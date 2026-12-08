@@ -1,0 +1,7 @@
+# Work directories: datasets, Harbor jobs, logs, keys
+work/
+jobs/
+*.log
+*-key
+.venv/
+__pycache__/
