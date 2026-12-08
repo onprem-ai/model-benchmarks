@@ -62,3 +62,16 @@ the memory is a limit, not the use, which the first run measures.
   for `suite: office`, from the coding bundle's `run_job.sh` and `write_agentbench.py`.
 - LegalBench-RAG and OfficeBench: Harbor adapters of our own.
 - SpreadsheetBench: 75 and 75 by turns, or in the proportion of the 400 (103 and 47).
+
+## Pitfalls
+
+- **Docker runs out of network address pools.** Harbor gives every task a compose network of its own
+  (`<task>__<id>__env_default`). A run that is stopped leaves its networks behind, and Docker's default
+  pools hold about 30 such networks: the next run's tasks then fail before the agent starts ("all
+  predefined address pools have been fully subnetted"), every one as a harness error. After stopping a
+  run, remove its task containers and networks (names `<task>__<id>__env-main-1` and
+  `<task>__<id>__env_default`); on a harness host that runs many agents, give the Docker daemon larger
+  `default-address-pools`. Seen on 2026-12-08 with 18 agents after two stopped runs.
+- **Task memory is a limit, not the use.** SpreadsheetBench tasks are allowed 4 GB and used 15 to 110 MB
+  (up to about 700 MB while LibreOffice recalculates) in the first runs: CPU, not memory, bounds how many
+  run at once.
