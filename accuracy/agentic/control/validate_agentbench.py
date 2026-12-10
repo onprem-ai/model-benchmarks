@@ -15,7 +15,7 @@ import jsonschema
 import yaml
 from referencing import Registry, Resource
 
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
 CATALOG = os.environ.get("DEPLOYMENT_CATALOG_DIR") or os.path.join(ROOT, "..", "deployment-catalog")
 SCHEMAS = os.path.join(CATALOG, "spec", "schemas", "ai-deploy-profiles")
 BENCHMARK_ID = "https://schemas.onprem.ai/ai-deploy-profiles/v1.1.0/benchmark.schema.json"

@@ -2,7 +2,7 @@
 # prepare.sh: the office task sets on a harness host, from the pinned harbor-datasets commit.
 #
 #   ACB_WORK_DIR=~/agentic-benchmarks-work OFFICEQA_CORPUS_IMAGE=<image>@sha256:<digest> \
-#     agentic/office/scripts/prepare.sh
+#     accuracy/agentic/office/scripts/prepare.sh
 #
 # Writes $ACB_WORK_DIR/office/<benchmark>/<task>/ for every task of tasks/*.txt, nothing else:
 #   spreadsheetbench-verified150   SpreadsheetBench Verified, the 150 of tasks/spreadsheetbench-verified150.txt

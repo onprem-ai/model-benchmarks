@@ -1,6 +1,6 @@
 # Agentic accuracy benchmarks: coding and office
 
-Status: the coding bundle runs from this repository's `agentic/` (first comparison of six
+Status: the coding bundle runs from this repository's `accuracy/agentic/` (first comparison of six
 deploy profiles, 2026-11-28; results in the profiles' journals). The control plane reads a
 profile's agentic benchmark files, checks them against their schema
 (`benchmark.file-schema`), and the profile page shows, for each suite, the newest result of
