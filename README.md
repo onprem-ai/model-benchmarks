@@ -1,7 +1,7 @@
-# Model benchmarks
+# onprem.ai Model benchmarks
 
-Measurements of deploy profiles that run outside the platform: what a deployed model gets right
-(agentic bundles) and, later, the load workloads. Every run writes result files in the format of the
+Measurements of deploy profiles that run outside the [platform](https://github.com/onprem-ai/platform): what a deployed model gets right
+(agentic bundles) and, later, the load workloads. Every run generates result files in the format of the
 [deployment-catalog](https://github.com/onprem-ai/deployment-catalog) specification
 (`spec/schemas/ai-deploy-profiles/`), which go into the measured card's `benchmarks/` directory.
 
