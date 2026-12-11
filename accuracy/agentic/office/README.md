@@ -30,7 +30,7 @@ and writes the same lists again:
 ```sh
 ACB_WORK_DIR=~/agentic-benchmarks-work \
 OFFICEQA_CORPUS_IMAGE=<registry>/officeqa-corpus@sha256:<digest> \
-  agentic/office/scripts/prepare.sh
+  accuracy/agentic/office/scripts/prepare.sh
 ```
 
 It takes the pinned harbor-datasets commit (`pins.env`), copies the listed tasks to
