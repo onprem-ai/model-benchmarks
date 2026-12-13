@@ -79,7 +79,7 @@ task: the radar shows where a model is weak, the totals compare models.
 |---|---|---|---|
 | SpreadsheetBench | 150 of SpreadsheetBench Verified (400) | editing real `.xlsx` files: formulas, restructuring, cleanup | the result cells against the answer file, after LibreOffice recalculates the formulas |
 | OfficeBench | 100 of 300 | multi-step tasks across Word, Excel, PDF, email and calendar with the benchmark's app tools | the benchmark's own checks on the result files: contains, does not contain, file exists, cell value, exact match |
-| LegalBench-RAG | 100 of 6,889 | finding and citing the passages of a legal corpus (714 contracts, NDAs, merger agreements, privacy policies) that answer a question, with a search tool | precision and recall of the cited characters against the gold passages |
+| LegalBench-RAG | 100 of 6,889 | finding and citing the passages of a legal corpus (714 contracts, NDAs, merger agreements, privacy policies) that answer a question, with the shell and a `cite` tool | precision and recall of the cited characters against the gold passages |
 | OfficeQA Pro | 133 | an agent finds and combines figures in 697 U.S. Treasury Bulletins (1939 to 2025, 89,000 pages, nested tables, footnotes, scans) with file and code tools | the benchmark's `reward.py`: exact match after normalization (0.0 % relative error); 0.1, 1 and 5 % recorded beside it |
 
 No benchmark of the bundle needs a judge model: every grade is computed by code from the
@@ -104,12 +104,12 @@ groups. Radar axes, where the benchmark defines groups:
   The agent has no web access. About 22 % of the questions need an outside figure (for
   example a historical exchange rate); they stay in the 133 and fail without it, the same
   for every profile.
-- OfficeBench offers its agent an `llm` app that calls OpenAI by default. The harness points
-  it at the profile being measured, so no document leaves the platform and no other model
-  helps.
+- OfficeBench offers its agent an `llm` app that calls OpenAI. The bundle leaves it out: the
+  model it would stand in for is the agent itself, and the task has no network, so no
+  document leaves the host and no other model helps.
 - LegalBench-RAG's MAUD merger agreements reach 1M characters (about 250k tokens), more
-  than many profiles' context: the agent reads through the search tool, never the whole
-  corpus at once.
+  than many profiles' context: the agent searches it with the shell, never reads the
+  whole corpus at once.
 - SpreadsheetBench Verified grades identically with LibreOffice and Excel (0 differences on
   its 400 tasks); the full 912 have a few tasks with Excel 365 functions LibreOffice cannot
   compute.

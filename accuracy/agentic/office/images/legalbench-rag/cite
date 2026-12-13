@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""cite FILE QUOTE: add the passage QUOTE of FILE to /app/answer.json as a character range.
+
+FILE is a path below /corpus (cuad/..., maud/..., contractnli/..., privacy_qa/...), with or without the
+/corpus/ prefix. QUOTE is copied exactly from the file; whitespace runs may differ (a newline in the file
+matches a space in the quote). A quote that occurs more than once is refused: quote more of it.
+`cite --list` shows the citations so far; `cite --clear` removes them all.
+"""
+import json, os, re, sys
+
+ANSWER = "/app/answer.json"
+
+def load():
+    return json.load(open(ANSWER)) if os.path.exists(ANSWER) else []
+
+def main(argv):
+    if argv[1:] == ["--list"]:
+        for c in load():
+            print(f'{c["file_path"]} [{c["start"]}, {c["end"]}]')
+        return 0
+    if argv[1:] == ["--clear"]:
+        json.dump([], open(ANSWER, "w")); print("cleared"); return 0
+    if len(argv) != 3:
+        print(__doc__, file=sys.stderr); return 2
+    rel = argv[1].removeprefix("/corpus/").lstrip("/")
+    path = os.path.join("/corpus", rel)
+    if not os.path.isfile(path):
+        print(f"no such corpus file: {rel}", file=sys.stderr); return 1
+    text = open(path, encoding="utf-8").read()
+    words = argv[2].split()
+    if not words:
+        print("empty quote", file=sys.stderr); return 1
+    pattern = r"\s+".join(re.escape(w) for w in words)
+    found = [m.span() for m in re.finditer(pattern, text)]
+    if not found:
+        print("quote not found in the file (copy it exactly)", file=sys.stderr); return 1
+    if len(found) > 1:
+        print(f"quote occurs {len(found)} times in the file; quote more of it", file=sys.stderr); return 1
+    start, end = found[0]
+    cites = load(); cites.append({"file_path": rel, "start": start, "end": end})
+    json.dump(cites, open(ANSWER, "w"), indent=1)
+    print(f"cited {rel} [{start}, {end}] ({end - start} characters)")
+    return 0
+
+sys.exit(main(sys.argv))
