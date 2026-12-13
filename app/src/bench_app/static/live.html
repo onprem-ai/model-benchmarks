@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>bench-app: live</title>
+<!-- Terminal grid from harbor-bench-live (onprem-ai/harbor-bench-api); xterm.js is vendored at image build. -->
+<link rel="stylesheet" href="/static/vendor/xterm/xterm.css">
+<script src="/static/vendor/xterm/xterm.js"></script>
+<script src="/static/vendor/xterm/addon-fit.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace; background: #0a0a0a; color: #c0c0c0;
+         height: 100vh; overflow: hidden; display: flex; flex-direction: column; }
+  #top { display: flex; align-items: center; gap: 10px; padding: 4px 10px; background: #111; border-bottom: 1px solid #2a2a2a; font-size: 12px; flex-shrink: 0; }
+  #top b { color: #e6e6e6; font-weight: 500; }
+  #status { padding: 1px 7px; border: 1px solid #555; font-size: 11px; }
+  #status.live { color: #3ecf8e; border-color: #3ecf8e; } #status.off { color: #ff6b6b; border-color: #ff6b6b; }
+  #top .ctrl { display: flex; gap: 3px; } #top .ctrl button { background: transparent; color: #888; border: 1px solid #333; padding: 1px 6px; font: inherit; font-size: 11px; cursor: pointer; }
+  #top .ctrl button.active, #top .ctrl button:hover { color: #fff; border-color: #888; }
+  #meta { margin-left: auto; color: #777; }
+  #error { display: none; padding: 4px 10px; background: #2a1010; color: #ff8a8a; font-size: 12px; flex-shrink: 0; }
+  /* FIXED GRID: cells keep their size whatever the terminals hold (height 0 + flex on the body). */
+  #grid { flex: 1 1 auto; min-height: 0; display: grid; gap: 4px; padding: 4px; }
+  .card { display: flex; flex-direction: column; min-height: 0; height: 100%; border: 1px solid #333; background: #0a0a0a; overflow: hidden; }
+  .card-head { display: flex; gap: 8px; align-items: center; padding: 2px 6px; background: #111; font-size: 11px; flex-shrink: 0; white-space: nowrap; overflow: hidden; }
+  .card-head .task { color: #e6e6e6; overflow: hidden; text-overflow: ellipsis; }
+  .card-head .phase { color: #b38cff; margin-left: auto; }
+  .card-body { flex: 1 1 auto; height: 0; min-height: 0; position: relative; }
+  .card-body .xterm { height: 100%; }
+  .card-body .xterm-viewport { scrollbar-width: none; }
+  .card-foot { font-size: 10px; color: #8b95a1; padding: 2px 6px; border-top: 1px solid #1c1c1c; flex-shrink: 0; height: 2.6em; overflow: hidden; }
+  .card .nopane { color: #666; font-size: 11px; padding: 8px; }
+  #empty { margin: auto; color: #666; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="top">
+  <b id="title">live</b><span id="status">connecting</span>
+  <span class="ctrl" id="layout"><button data-cols="0" class="active">auto</button><button data-cols="2">2</button><button data-cols="3">3</button><button data-cols="4">4</button></span>
+  <span class="ctrl" id="font"><button data-size="9">9</button><button data-size="11" class="active">11</button><button data-size="13">13</button></span>
+  <span id="meta"></span>
+</div>
+<div id="error" role="alert"></div>
+<div id="grid"><div id="empty">Waiting for running tasks ...</div></div>
+<script>
+"use strict";
+const runId = new URLSearchParams(location.search).get("run");
+const grid = document.getElementById("grid");
+const tiles = new Map(); // trial -> {card, term, fit, head, foot}
+let fontSize = 11, cols = 0;
+
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function layout() {
+  const n = Math.max(tiles.size, 1);
+  const c = cols || Math.min(4, Math.ceil(Math.sqrt(n * 1.6)));
+  const r = Math.ceil(n / c);
+  grid.style.gridTemplateColumns = `repeat(${c}, minmax(0, 1fr))`;
+  grid.style.gridTemplateRows = `repeat(${r}, minmax(0, 1fr))`;
+  requestAnimationFrame(() => tiles.forEach((t) => { try { t.fit.fit(); } catch (e) { /* hidden card: fits on the next layout */ } }));
+}
+
+function addTile(tile) {
+  document.getElementById("empty")?.remove();
+  const card = document.createElement("div");
+  card.className = "card";
+  card.innerHTML = `<div class="card-head"><span class="task">${esc(tile.task)}</span><span class="phase"></span></div>
+    <div class="card-body"></div><div class="card-foot"></div>`;
+  grid.appendChild(card);
+  const term = new Terminal({ fontSize, convertEol: true, disableStdin: true, cursorBlink: false, scrollback: 2000,
+    theme: { background: "#0a0a0a", foreground: "#c8c8c8" } });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(card.querySelector(".card-body"));
+  if (!tile.container) card.querySelector(".card-body").insertAdjacentHTML("beforeend", '<div class="nopane">starting container ...</div>');
+  tiles.set(tile.trial, { card, term, fit, head: card.querySelector(".phase"), foot: card.querySelector(".card-foot"), task: tile.task });
+}
+
+function onTick(message) {
+  const seen = new Set();
+  for (const tile of message.tiles) {
+    seen.add(tile.trial);
+    if (!tiles.has(tile.trial)) addTile(tile);
+    const t = tiles.get(tile.trial);
+    t.head.textContent = tile.phase || "";
+    if (tile.container) t.card.querySelector(".nopane")?.remove();
+  }
+  for (const [trial, t] of tiles) {
+    if (!seen.has(trial)) { t.term.dispose(); t.card.remove(); tiles.delete(trial); }
+  }
+  for (const u of message.updates) {
+    const t = [...tiles.values()].find((x) => x.task === u.task);
+    if (!t) continue;
+    if (u.pane) { if (u.reset) t.term.reset(); t.term.write(u.pane); }
+    if (u.trajectory) t.foot.textContent = `step ${u.trajectory.step}: ${u.trajectory.summary}`;
+  }
+  document.getElementById("meta").textContent = `${tiles.size} running`;
+  if (!tiles.size && !document.getElementById("empty")) grid.innerHTML = '<div id="empty">No task of this run is running.</div>';
+  layout();
+}
+
+function connect() {
+  const status = document.getElementById("status");
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/runs/${encodeURIComponent(runId)}/live`);
+  ws.onopen = () => { status.textContent = "live"; status.className = "live"; };
+  ws.onmessage = (event) => {
+    const message = JSON.parse(event.data);
+    const error = document.getElementById("error");
+    if (message.type === "error") { error.textContent = message.message; error.style.display = "block"; return; }
+    error.style.display = "none";
+    if (message.type === "tick") onTick(message);
+  };
+  ws.onclose = () => { status.textContent = "reconnecting"; status.className = "off"; setTimeout(connect, 2000); };
+}
+
+document.querySelectorAll("#layout button").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll("#layout button").forEach((x) => x.classList.toggle("active", x === b));
+  cols = parseInt(b.dataset.cols, 10); layout();
+}));
+document.querySelectorAll("#font button").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll("#font button").forEach((x) => x.classList.toggle("active", x === b));
+  fontSize = parseInt(b.dataset.size, 10); tiles.forEach((t) => (t.term.options.fontSize = fontSize)); layout();
+}));
+window.addEventListener("resize", layout);
+
+fetch(`/api/runs/${encodeURIComponent(runId)}`).then((r) => r.json()).then((d) => {
+  if (d.run) document.getElementById("title").textContent = `${d.benchmark.title} · ${d.model.name}`;
+});
+connect();
+</script>
+</body>
+</html>

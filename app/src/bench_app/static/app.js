@@ -1,0 +1,246 @@
+"use strict";
+// bench-app dashboard: the index (models x benchmarks), runs with their controls, endpoints and models.
+// Everything comes from the app's API; the page computes nothing the API could.
+
+const view = document.getElementById("view");
+let timer = null;
+let benchmarks = [];
+
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const pct = (v) => (v === null || v === undefined ? "–" : (100 * v).toFixed(1) + "%");
+const ACTIVE = new Set(["queued", "running", "paused", "cancelling"]);
+
+function toast(message, bad = false) {
+  const t = document.getElementById("toast");
+  t.textContent = message;
+  t.className = "show" + (bad ? " bad" : "");
+  clearTimeout(t._h);
+  t._h = setTimeout(() => (t.className = ""), bad ? 9000 : 3500);
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  let payload = null;
+  try { payload = await response.json(); } catch { payload = null; }
+  if (!response.ok) {
+    const detail = payload && payload.detail ? (typeof payload.detail === "string" ? payload.detail : JSON.stringify(payload.detail)) : response.statusText;
+    throw new Error(`${response.status}: ${detail}`);
+  }
+  return payload;
+}
+
+function loading() { view.innerHTML = '<p><span class="spinner"></span></p>'; }
+function failed(error) { view.innerHTML = `<div class="note err">${esc(error.message)}</div>`; }
+
+function setNav(name) {
+  document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("active", a.dataset.nav === name));
+}
+
+// ------------------------------------------------------------------ index
+async function showIndex() {
+  setNav("index");
+  const [rows] = await Promise.all([api("/api/index")]);
+  const coding = benchmarks.filter((b) => b.suite === "coding");
+  const office = benchmarks.filter((b) => b.suite === "office");
+  const head = (list, label) => `<th colspan="${list.length}" style="text-align:center">${label}</th>`;
+  let html = `<h1>Accuracy index</h1>
+    <p class="sub">Every model against the seven index benchmarks. A cell shows the latest run: the share of all tasks solved (a task without a result counts as not solved).</p>`;
+  if (!rows.length) {
+    html += `<div class="panel">No models yet. Add an endpoint and a model under <a href="#/setup">Endpoints and models</a>.</div>`;
+    view.innerHTML = html;
+    return;
+  }
+  html += `<div class="panel" style="overflow-x:auto"><table class="index"><thead>
+    <tr><th></th>${head(coding, "Coding")}${head(office, "Office")}<th></th></tr>
+    <tr><th>Model</th>${[...coding, ...office].map((b) => `<th class="bench">${esc(b.title)}<small>${esc(b.agent)}</small></th>`).join("")}<th>Complete</th></tr>
+    </thead><tbody>`;
+  let anyActive = false;
+  for (const row of rows) {
+    html += `<tr><td><b>${esc(row.model.name)}</b><div class="muted mono">${esc(row.model.served_model_name)}</div></td>`;
+    for (const b of [...coding, ...office]) {
+      const cell = row.cells.find((c) => c.benchmark_key === b.key);
+      const run = cell && cell.run;
+      if (!run) {
+        const checks = cell && cell.n_checks ? ` · <a href="#/runs">${cell.n_checks} check run${cell.n_checks > 1 ? "s" : ""}</a>` : "";
+        html += `<td class="cell empty"><div class="score">·</div><div class="meta">not run${checks}</div>
+          <button class="small" data-start="${esc(row.model.model_id)}" data-bench="${esc(b.key)}">Start</button></td>`;
+        continue;
+      }
+      const active = ACTIVE.has(run.state);
+      anyActive ||= active;
+      const done = run.n_tasks ? (100 * run.n_finished) / run.n_tasks : 0;
+      html += `<td class="cell"><a href="#/run/${esc(run.run_id)}" style="color:inherit">
+        <div class="score">${pct(run.score)}</div>
+        <div class="meta"><span class="state ${esc(run.state)}">${esc(run.state)}</span> ${run.n_finished}/${run.n_tasks}${run.n_errors ? ` · ${run.n_errors} err` : ""}</div>
+        ${active ? `<div class="bar"><span style="width:${done.toFixed(1)}%"></span></div>` : ""}</a>
+        ${active ? "" : `<button class="small" data-start="${esc(row.model.model_id)}" data-bench="${esc(b.key)}">Run again</button>`}
+        </td>`;
+    }
+    html += `<td class="cell"><div class="score">${row.complete}/${benchmarks.length}</div></td></tr>`;
+  }
+  html += `</tbody></table></div>`;
+  const notes = benchmarks.filter((b) => b.note);
+  if (notes.length) html += notes.map((b) => `<div class="note"><b>${esc(b.title)}:</b> ${esc(b.note)}</div>`).join("");
+  view.innerHTML = html;
+  view.querySelectorAll("[data-start]").forEach((button) => button.addEventListener("click", () => startRun(button.dataset.start, button.dataset.bench)));
+  if (anyActive) timer = setTimeout(route, 4000);
+}
+
+async function startRun(modelId, benchKey) {
+  const b = benchmarks.find((x) => x.key === benchKey);
+  const answer = prompt(`Start ${b.title}. Tasks at once (you can change it while it runs):`, "4");
+  if (answer === null) return;
+  const concurrency = parseInt(answer, 10);
+  if (!(concurrency >= 1)) { toast("Tasks at once must be 1 or more.", true); return; }
+  try {
+    const run = await api("/api/runs", { method: "POST", body: { model_id: modelId, benchmark_key: benchKey, concurrency } });
+    location.hash = `#/run/${run.run_id}`;
+  } catch (error) { toast(error.message, true); }
+}
+
+// ------------------------------------------------------------------ runs
+async function showRuns() {
+  setNav("runs");
+  const [runs, models] = await Promise.all([api("/api/runs"), api("/api/models")]);
+  const name = Object.fromEntries(models.map((m) => [m.model_id, m.name]));
+  let html = `<h1>Runs</h1><p class="sub">Every run, newest first.</p><div class="panel"><table><thead><tr>
+    <th>Started</th><th>Model</th><th>Benchmark</th><th>Agent</th><th>State</th><th>Tasks</th><th>Score</th></tr></thead><tbody>`;
+  for (const r of runs) {
+    const b = benchmarks.find((x) => x.key === r.benchmark_key);
+    html += `<tr><td class="mono"><a href="#/run/${esc(r.run_id)}">${esc(r.created_at)}</a></td><td>${esc(name[r.model_id])}</td>
+      <td>${esc(b ? b.title : r.benchmark_key)}</td><td class="mono">${esc(r.agent)}</td>
+      <td><span class="state ${esc(r.state)}">${esc(r.state)}</span></td><td>${r.n_finished}/${r.n_tasks}</td><td class="mono">${pct(r.score)}</td></tr>`;
+  }
+  if (!runs.length) html += `<tr><td colspan="7" class="muted">No runs yet.</td></tr>`;
+  view.innerHTML = html + "</tbody></table></div>";
+}
+
+async function showRun(runId) {
+  setNav("runs");
+  const [d, config] = await Promise.all([api(`/api/runs/${encodeURIComponent(runId)}`), api("/api/config")]);
+  const r = d.run;
+  const active = ACTIVE.has(r.state);
+  const c = d.counts || {};
+  let html = `<div class="row" style="justify-content:space-between">
+    <div><h1>${esc(d.benchmark.title)} <span class="muted">·</span> ${esc(d.model.name)}</h1>
+    <p class="sub"><span class="state ${esc(r.state)}">${esc(r.state)}</span> agent <span class="mono">${esc(r.agent)}</span> · run <span class="mono">${esc(r.run_id)}</span> · Harbor job <span class="mono">${esc(r.harbor_job_id)}</span></p></div>
+    <div class="row"><a class="btn" href="/static/live.html?run=${encodeURIComponent(r.run_id)}" target="_blank">Live view</a>
+    ${config.viewer_url ? `<a class="btn" href="${esc(config.viewer_url)}" target="_blank">Transcripts</a>` : ""}</div></div>`;
+  if (d.harbor_error) html += `<div class="note err">Harbor could not be read: ${esc(d.harbor_error)}. The figures below are the last ones seen.</div>`;
+  if (d.benchmark.note) html += `<div class="note">${esc(d.benchmark.note)}</div>`;
+  html += `<div class="kpis">
+    <div class="kpi"><b>${pct(r.score)}</b><span>score (all ${r.n_tasks} tasks)</span></div>
+    <div class="kpi"><b>${r.n_finished}/${r.n_tasks}</b><span>finished</span></div>
+    <div class="kpi"><b>${c.n_running ?? "–"}</b><span>running now</span></div>
+    <div class="kpi"><b>${(c.n_queued ?? 0) + (c.n_paused ?? 0)}</b><span>waiting</span></div>
+    <div class="kpi"><b>${r.n_errors}</b><span>errors</span></div></div>`;
+  html += `<div class="panel row" style="justify-content:space-between">
+    <div class="conc"><label for="conc" style="display:inline">Tasks at once</label>
+      <input id="conc" type="range" min="1" max="64" value="${d.concurrency ?? 1}" ${active && d.concurrency ? "" : "disabled"}>
+      <output id="conc-out">${d.concurrency ?? "–"}</output>
+      <button id="conc-apply" ${active && d.concurrency ? "" : "disabled"} title="${active ? "" : "the run is not active"}">Apply</button></div>
+    <div class="row">
+      <button data-act="pause" ${r.state === "running" || r.state === "queued" ? "" : "disabled"}>Pause</button>
+      <button data-act="resume" ${r.state === "paused" ? "" : "disabled"}>Resume</button>
+      <button data-act="retry-errors" ${r.n_errors && !active ? "" : "disabled"} title="start the tasks that ended in an error again">Retry errors</button>
+      <button data-act="cancel" class="danger" ${active ? "" : "disabled"}>Cancel</button></div></div>`;
+  const errors = Object.entries(d.error_types || {});
+  if (errors.length) html += `<h2>Errors by type</h2><div class="panel row">${errors.map(([k, n]) => `<span class="mono">${esc(k)}: ${n}</span>`).join(" · ")}</div>`;
+  html += `<h2>Tasks</h2><div class="panel"><table><thead><tr><th>Task</th><th>State</th><th>Phase</th><th>Reward</th><th>Error</th><th>Attempts</th></tr></thead><tbody>`;
+  for (const t of d.tasks) {
+    const cls = t.reward === null ? "" : t.reward >= 1 ? "reward1" : t.reward <= 0 ? "reward0" : "";
+    html += `<tr><td class="mono">${esc(t.task)}</td><td><span class="state ${esc(t.state)}">${esc(t.state)}</span></td>
+      <td class="mono">${esc(t.phase ?? "")}</td><td class="mono ${cls}">${t.reward === null ? "–" : t.reward.toFixed(3)}</td>
+      <td class="mono">${esc(t.error_type ?? "")}</td><td>${t.attempts}</td></tr>`;
+  }
+  view.innerHTML = html + "</tbody></table></div>";
+  const slider = document.getElementById("conc");
+  slider.addEventListener("input", () => (document.getElementById("conc-out").textContent = slider.value));
+  document.getElementById("conc-apply").addEventListener("click", async () => {
+    try { await api(`/api/runs/${r.run_id}/concurrency`, { method: "POST", body: { concurrency: parseInt(slider.value, 10) } }); toast(`Tasks at once: ${slider.value}`); route(); }
+    catch (error) { toast(error.message, true); }
+  });
+  view.querySelectorAll("[data-act]").forEach((button) => button.addEventListener("click", async () => {
+    const act = button.dataset.act;
+    if (act === "cancel" && !confirm("Cancel the run? Running tasks are stopped.")) return;
+    try {
+      const out = await api(`/api/runs/${r.run_id}/${act}`, { method: "POST", body: act === "cancel" ? { force: true } : undefined });
+      toast(act === "retry-errors" ? `Started again: ${out.retried.length} tasks` : `${act}: done`);
+      route();
+    } catch (error) { toast(error.message, true); }
+  }));
+  if (active) timer = setTimeout(route, 3000);
+}
+
+// ------------------------------------------------------------------ endpoints and models
+async function showSetup() {
+  setNav("setup");
+  const [endpoints, models] = await Promise.all([api("/api/endpoints"), api("/api/models")]);
+  const epName = Object.fromEntries(endpoints.map((e) => [e.endpoint_id, e.name]));
+  view.innerHTML = `<h1>Endpoints and models</h1>
+  <p class="sub">An endpoint is any OpenAI-compatible API; a model is one model it serves, with the sampling values its publisher recommends.</p>
+  <div class="grid2">
+   <div class="panel"><h2 style="margin-top:0">Endpoints</h2>
+    <table><thead><tr><th>Name</th><th>Base URL</th></tr></thead><tbody>
+    ${endpoints.map((e) => `<tr><td>${esc(e.name)}</td><td class="mono">${esc(e.base_url)}</td></tr>`).join("") || '<tr><td colspan="2" class="muted">None yet.</td></tr>'}
+    </tbody></table>
+    <h2>Add an endpoint</h2>
+    <form id="ep-form">
+     <label>Name<input name="name" required placeholder="gateway node A"></label>
+     <label>Base URL (ends in /v1)<input name="base_url" required placeholder="https://10.0.0.5:8443/v1"></label>
+     <label>API key (stored in a file, never shown again)<input name="api_key" type="password" required autocomplete="off"></label>
+     <div><button class="primary">Add endpoint</button></div></form></div>
+   <div class="panel"><h2 style="margin-top:0">Models</h2>
+    <table><thead><tr><th>Name</th><th>Endpoint</th><th>Model name</th><th>Sampling</th><th>Context</th></tr></thead><tbody>
+    ${models.map((m) => `<tr><td>${esc(m.name)}</td><td>${esc(epName[m.endpoint_id])}</td><td class="mono">${esc(m.served_model_name)}</td>
+      <td class="mono">t=${m.temperature ?? "–"} p=${m.top_p ?? "–"} ${esc(m.reasoning_effort ?? "")}</td><td class="mono">${m.context_tokens}</td></tr>`).join("") || '<tr><td colspan="5" class="muted">None yet.</td></tr>'}
+    </tbody></table>
+    <h2>Add a model</h2>
+    <form id="m-form">
+     <label>Name in the index<input name="name" required></label>
+     <label>Endpoint<select name="endpoint_id" required>${endpoints.map((e) => `<option value="${esc(e.endpoint_id)}">${esc(e.name)}</option>`).join("")}</select></label>
+     <label>Model name the endpoint expects<input name="served_model_name" required></label>
+     <div class="row"><label>Temperature<input name="temperature" type="number" step="0.05" min="0" max="2" value="1.0"></label>
+      <label>top_p<input name="top_p" type="number" step="0.01" min="0.01" max="1" value="0.95"></label>
+      <label>reasoning_effort<input name="reasoning_effort" placeholder="high (empty: none)"></label></div>
+     <div class="row"><label>Context tokens<input name="context_tokens" type="number" min="1" required value="131072"></label>
+      <label>Card (deploy profile path, optional)<input name="card" placeholder="nvidia-rtx-pro-6000-blackwell/..."></label></div>
+     <div><button class="primary" ${endpoints.length ? "" : "disabled title='add an endpoint first'"}>Add model</button></div></form></div>
+  </div>`;
+  const submit = (id, path, convert) => document.getElementById(id).addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const body = convert(Object.fromEntries(new FormData(event.target)));
+    try { await api(path, { method: "POST", body }); toast("Added."); route(); } catch (error) { toast(error.message, true); }
+  });
+  submit("ep-form", "/api/endpoints", (b) => b);
+  submit("m-form", "/api/models", (b) => ({
+    ...b,
+    temperature: b.temperature === "" ? null : parseFloat(b.temperature),
+    top_p: b.top_p === "" ? null : parseFloat(b.top_p),
+    reasoning_effort: b.reasoning_effort || null,
+    context_tokens: parseInt(b.context_tokens, 10),
+    card: b.card || null,
+  }));
+}
+
+// ------------------------------------------------------------------ router
+async function route() {
+  clearTimeout(timer);
+  const hash = location.hash || "#/";
+  const first = !view.dataset.loaded;
+  if (first) loading();
+  try {
+    if (!benchmarks.length) benchmarks = await api("/api/benchmarks");
+    if (hash.startsWith("#/run/")) await showRun(decodeURIComponent(hash.slice(6)));
+    else if (hash === "#/runs") await showRuns();
+    else if (hash === "#/setup") await showSetup();
+    else await showIndex();
+    view.dataset.loaded = "1";
+  } catch (error) { failed(error); }
+}
+window.addEventListener("hashchange", () => { delete view.dataset.loaded; route(); });
+route();

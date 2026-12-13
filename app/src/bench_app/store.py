@@ -1,0 +1,177 @@
+"""The app's own records: endpoints, models and runs, in SQLite. Endpoint keys live in files, never in a row.
+
+A run is one Harbor job of one benchmark for one model; Harbor holds the job's tasks and results, the run
+row holds which model and benchmark it was for, and the last state the app saw (so the index shows the
+outcome while harbor serve is down).
+"""
+import os
+import secrets
+from datetime import UTC, datetime
+from pathlib import Path
+
+import aiosqlite
+from pydantic import BaseModel, Field
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS endpoints (
+    endpoint_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    base_url TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS models (
+    model_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    endpoint_id TEXT NOT NULL REFERENCES endpoints(endpoint_id),
+    served_model_name TEXT NOT NULL,
+    temperature REAL,
+    top_p REAL,
+    reasoning_effort TEXT,
+    context_tokens INTEGER NOT NULL CHECK (context_tokens > 0),
+    card TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    model_id TEXT NOT NULL REFERENCES models(model_id),
+    benchmark_key TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    harbor_job_id TEXT NOT NULL UNIQUE,
+    n_tasks INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    n_finished INTEGER NOT NULL DEFAULT 0,
+    n_errors INTEGER NOT NULL DEFAULT 0,
+    score REAL,
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+);
+"""
+
+
+def now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}-{secrets.token_hex(6)}"
+
+
+class Endpoint(BaseModel):
+    endpoint_id: str
+    name: str
+    base_url: str = Field(description="OpenAI-compatible base URL ending in /v1")
+    created_at: str
+
+
+class Model(BaseModel):
+    model_id: str
+    name: str = Field(description="the name the index shows, e.g. qwen3.8-flash-next on node A")
+    endpoint_id: str
+    served_model_name: str = Field(description="the model name the endpoint expects in requests")
+    temperature: float | None = None
+    top_p: float | None = None
+    reasoning_effort: str | None = None
+    context_tokens: int = Field(gt=0)
+    card: str | None = Field(default=None, description="deploy profile path in the catalog; result files need one")
+    created_at: str
+
+
+class Run(BaseModel):
+    run_id: str
+    model_id: str
+    benchmark_key: str
+    agent: str
+    harbor_job_id: str
+    n_tasks: int
+    state: str = Field(description="Harbor's job state as last seen: queued, running, paused, finished, cancelled")
+    n_finished: int
+    n_errors: int
+    score: float | None = Field(description="sum of the rewards over all tasks of the benchmark; a task without a reward counts 0")
+    created_at: str
+    finished_at: str | None
+
+
+class Store:
+    def __init__(self, data_dir: Path):
+        self.data_dir = data_dir
+        self.keys_dir = data_dir / "keys"
+        self.db_path = data_dir / "bench-app.sqlite"
+
+    async def open(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.keys_dir.mkdir(mode=0o700, exist_ok=True)
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.executescript(SCHEMA)
+            await db.commit()
+
+    async def _rows(self, query: str, params: tuple = ()) -> list[dict]:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            return [dict(r) for r in await (await db.execute(query, params)).fetchall()]
+
+    async def _write(self, query: str, params: tuple) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA foreign_keys = ON")
+            await db.execute(query, params)
+            await db.commit()
+
+    # endpoints
+    def _key_file(self, endpoint_id: str) -> Path:
+        return self.keys_dir / f"{endpoint_id}.key"
+
+    async def add_endpoint(self, name: str, base_url: str, api_key: str) -> Endpoint:
+        endpoint = Endpoint(endpoint_id=new_id("ep"), name=name, base_url=base_url.rstrip("/"), created_at=now())
+        key_file = self._key_file(endpoint.endpoint_id)
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(api_key)
+        await self._write("INSERT INTO endpoints VALUES (?, ?, ?, ?)",
+                          (endpoint.endpoint_id, endpoint.name, endpoint.base_url, endpoint.created_at))
+        return endpoint
+
+    async def endpoints(self) -> list[Endpoint]:
+        return [Endpoint(**r) for r in await self._rows("SELECT * FROM endpoints ORDER BY name")]
+
+    async def endpoint(self, endpoint_id: str) -> Endpoint | None:
+        rows = await self._rows("SELECT * FROM endpoints WHERE endpoint_id = ?", (endpoint_id,))
+        return Endpoint(**rows[0]) if rows else None
+
+    def api_key(self, endpoint_id: str) -> str:
+        return self._key_file(endpoint_id).read_text().strip()
+
+    # models
+    async def add_model(self, **fields) -> Model:
+        model = Model(model_id=new_id("m"), created_at=now(), **fields)
+        await self._write(
+            "INSERT INTO models VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (model.model_id, model.name, model.endpoint_id, model.served_model_name, model.temperature, model.top_p,
+             model.reasoning_effort, model.context_tokens, model.card, model.created_at))
+        return model
+
+    async def models(self) -> list[Model]:
+        return [Model(**r) for r in await self._rows("SELECT * FROM models ORDER BY name")]
+
+    async def model(self, model_id: str) -> Model | None:
+        rows = await self._rows("SELECT * FROM models WHERE model_id = ?", (model_id,))
+        return Model(**rows[0]) if rows else None
+
+    # runs
+    async def add_run(self, run: Run) -> None:
+        await self._write("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", tuple(run.model_dump().values()))
+
+    async def runs(self, model_id: str | None = None) -> list[Run]:
+        if model_id is None:
+            rows = await self._rows("SELECT * FROM runs ORDER BY created_at DESC")
+        else:
+            rows = await self._rows("SELECT * FROM runs WHERE model_id = ? ORDER BY created_at DESC", (model_id,))
+        return [Run(**r) for r in rows]
+
+    async def run(self, run_id: str) -> Run | None:
+        rows = await self._rows("SELECT * FROM runs WHERE run_id = ?", (run_id,))
+        return Run(**rows[0]) if rows else None
+
+    async def update_run(self, run_id: str, *, state: str, n_finished: int, n_errors: int,
+                         score: float | None, finished_at: str | None) -> None:
+        await self._write(
+            "UPDATE runs SET state = ?, n_finished = ?, n_errors = ?, score = ?, finished_at = ? WHERE run_id = ?",
+            (state, n_finished, n_errors, score, finished_at, run_id))

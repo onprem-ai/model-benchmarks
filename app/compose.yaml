@@ -1,0 +1,72 @@
+# bench-app: runs the accuracy index benchmarks against any OpenAI-compatible API.
+#
+#   ACB_WORK_DIR=/abs/path/to/work docker compose up -d --build     then open http://127.0.0.1:8400
+#
+# ACB_WORK_DIR holds the prepared task sets (office/<set>/, datasets/<set>/) and Harbor's job output. It is
+# mounted at the same path inside the containers as on the host: Harbor starts the task containers through
+# the host's docker daemon, which resolves their bind mounts on the host.
+# The Harbor fork checkout is expected next to this repo (../../harbor from app/); set HARBOR_SRC otherwise.
+name: bench-app
+
+x-paths: &work
+  type: bind
+  source: ${ACB_WORK_DIR:?set ACB_WORK_DIR to the absolute path of the prepared work directory}
+  target: ${ACB_WORK_DIR}
+
+services:
+  init:
+    image: alpine:3.22
+    # The key harbor serve and the app share; written once, never printed.
+    command: ["sh", "-c", "umask 077; [ -s /run/bench/harbor-api-key ] || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /run/bench/harbor-api-key"]
+    volumes: [bench-secrets:/run/bench]
+
+  harbor:
+    build:
+      context: docker
+      dockerfile: harbor.Dockerfile
+      additional_contexts:
+        harbor-src: ${HARBOR_SRC:-../../harbor}
+    image: bench-app-harbor:local
+    depends_on:
+      init: {condition: service_completed_successfully}
+    environment:
+      HARBOR_DATA_DIR: ${ACB_WORK_DIR}/harbor-serve
+      HARBOR_MAX_CONCURRENT: ${HARBOR_MAX_CONCURRENT:-32}
+    volumes:
+      - *work
+      - /var/run/docker.sock:/var/run/docker.sock
+      - bench-secrets:/run/bench:ro
+    ports: ["127.0.0.1:${HARBOR_PORT:-8390}:8390"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    healthcheck:
+      # harbor serve has no health route (and every route needs the key): a listening port is enough.
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8390), 2)"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    image: bench-app:local
+    depends_on:
+      harbor: {condition: service_healthy}
+    environment:
+      BENCH_HARBOR_URL: http://harbor:8390
+      ACB_WORK_DIR: ${ACB_WORK_DIR}
+      BENCH_REPO_DIR: /repo
+      BENCH_DATA_DIR: /data
+      BENCH_VIEWER_URL: ${BENCH_VIEWER_URL:-}
+    volumes:
+      - *work
+      - ..:/repo:ro
+      - bench-app-state:/data
+      - bench-secrets:/run/bench:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports: ["127.0.0.1:${BENCH_PORT:-8400}:8400"]
+    restart: unless-stopped
+
+volumes:
+  bench-secrets:
+  bench-app-state:

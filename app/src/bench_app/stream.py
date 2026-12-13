@@ -1,0 +1,155 @@
+"""Live view: the terminals of a run's running tasks, streamed to the browser over a WebSocket.
+
+From harbor-bench-live (onprem-ai/harbor-bench-api, branch harbor-bench-live). Every interval it asks
+Harbor which tasks of the run are running, finds their containers, checks the size of the agent's terminal
+file (stat, cheap) and reads only the new bytes of the ones that grew; all changes of one cycle go out as
+one message. Reading happens with `docker exec`, so Harbor itself is not changed.
+
+Only terminus-2 writes a terminal file (/logs/agent/terminus_2.pane); other agents show their phase only.
+"""
+import asyncio
+import json
+import logging
+import re
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from bench_app.harbor import HarborError
+
+log = logging.getLogger(__name__)
+router = APIRouter()
+
+PANE = "/logs/agent/terminus_2.pane"
+TRAJECTORY = "/logs/agent/trajectory.json"
+FIRST_READ_BYTES = 6000
+EXEC_TIMEOUT_SEC = 8
+
+
+async def _run(*args: str) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=EXEC_TIMEOUT_SEC)
+    except TimeoutError:
+        proc.kill()
+        return 124, "", f"timed out after {EXEC_TIMEOUT_SEC} s"
+    return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+
+
+async def _exec(container: str, command: str) -> str | None:
+    code, out, _ = await _run("docker", "exec", container, "sh", "-c", command)
+    return out if code == 0 else None
+
+
+def compose_project(trial: str) -> str:
+    """The compose project Harbor runs a trial in (its _sanitize_docker_compose_project_name): lowercase."""
+    name = f"{trial}__env".lower()
+    if not re.match(r"^[a-z0-9]", name):
+        name = "0" + name
+    return re.sub(r"[^a-z0-9_-]", "-", name)
+
+
+async def _containers() -> dict[str, str]:
+    """Running task containers: compose project -> name of its main container (where the agent works)."""
+    fmt = '{{.Names}}\t{{.Label "com.docker.compose.project"}}'
+    code, out, err = await _run("docker", "ps", "--filter", "label=com.docker.compose.service=main", "--format", fmt)
+    if code != 0:
+        raise RuntimeError(f"docker ps failed ({code}): {err.strip()[:300]}")
+    found = {}
+    for line in out.splitlines():
+        name, _, project = line.partition("\t")
+        if project:
+            found[project] = name
+    return found
+
+
+def _summary(trajectory_text: str) -> dict | None:
+    try:
+        steps = json.loads(trajectory_text).get("steps") or []
+    except ValueError:
+        return None
+    if not steps:
+        return None
+    last = steps[-1]
+    message = (last.get("message") or "").strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    text = message
+    if message.startswith("{"):
+        try:
+            parsed = json.loads(message)
+            text = parsed.get("analysis") or parsed.get("plan") or message
+        except ValueError:
+            pass
+    return {"step": last.get("step_id", len(steps)), "source": last.get("source", ""), "summary": text[:300]}
+
+
+class Viewer:
+    """One browser connection: its own read positions, so every viewer gets the full picture."""
+
+    def __init__(self):
+        self.pane_size: dict[str, int] = {}
+        self.trajectory_mtime: dict[str, int] = {}
+
+    async def tick(self, harbor, job_id: str) -> dict:
+        rollouts = await harbor.rollouts(job_id)
+        running = [r for r in rollouts if r["state"] in ("running", "cancelling")]
+        containers = await _containers()
+        tiles, fetch = [], []
+        for r in running:
+            trial = r["name"]
+            container = containers.get(compose_project(trial))
+            tiles.append({"task": r["task"]["name"], "trial": trial, "phase": r.get("phase"),
+                          "startedAt": r.get("started_at"), "container": container})
+            if container:
+                fetch.append((r["task"]["name"], container))
+
+        async def read(task: str, container: str) -> dict | None:
+            stat = await _exec(container, f"stat -c '%s %Y' {PANE} {TRAJECTORY} 2>/dev/null; true")
+            sizes = [line.split() for line in (stat or "").splitlines() if line.strip()]
+            pane_size = int(sizes[0][0]) if sizes else 0
+            traj_mtime = int(sizes[1][1]) if len(sizes) > 1 else 0
+            update: dict = {"task": task}
+            seen = self.pane_size.get(container)
+            if pane_size and (seen is None or pane_size > seen):
+                start = 0 if seen is None else seen
+                command = (f"tail -c {FIRST_READ_BYTES} {PANE}" if seen is None
+                           else f"tail -c +{start + 1} {PANE}")
+                chunk = await _exec(container, command)
+                if chunk:
+                    update["pane"] = chunk
+                    update["reset"] = seen is None
+                self.pane_size[container] = pane_size
+            if traj_mtime and traj_mtime > self.trajectory_mtime.get(container, 0):
+                self.trajectory_mtime[container] = traj_mtime
+                text = await _exec(container, f"cat {TRAJECTORY}")
+                if text and (summary := _summary(text)):
+                    update["trajectory"] = summary
+            return update if len(update) > 1 else None
+
+        updates = [u for u in await asyncio.gather(*(read(t, c) for t, c in fetch)) if u]
+        return {"type": "tick", "tiles": tiles, "updates": updates}
+
+
+@router.websocket("/api/runs/{run_id}/live")
+async def live(ws: WebSocket, run_id: str):
+    state = ws.app.state
+    run = await state.store.run(run_id)
+    await ws.accept()
+    if run is None:
+        await ws.send_text(json.dumps({"type": "error", "message": f"run {run_id} does not exist"}))
+        await ws.close()
+        return
+    viewer, last_error = Viewer(), None
+    try:
+        while True:
+            try:
+                await ws.send_text(json.dumps(await viewer.tick(state.harbor, run.harbor_job_id)))
+                last_error = None
+                await asyncio.sleep(state.settings.stream_interval_sec)
+            except (HarborError, RuntimeError) as exc:
+                message = str(exc)
+                if message != last_error:  # say it once per streak, not every cycle
+                    log.warning("live view of run %s: %s", run_id, message)
+                    await ws.send_text(json.dumps({"type": "error", "message": message}))
+                last_error = message
+                await asyncio.sleep(3)
+    except WebSocketDisconnect:
+        return
