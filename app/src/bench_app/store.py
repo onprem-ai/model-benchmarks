@@ -136,6 +136,9 @@ class Store:
         rows = await self._rows("SELECT * FROM endpoints WHERE endpoint_id = ?", (endpoint_id,))
         return Endpoint(**rows[0]) if rows else None
 
+    async def set_base_url(self, endpoint_id: str, base_url: str) -> None:
+        await self._write("UPDATE endpoints SET base_url = ? WHERE endpoint_id = ?", (base_url, endpoint_id))
+
     def api_key(self, endpoint_id: str) -> str:
         return self._key_file(endpoint_id).read_text().strip()
 

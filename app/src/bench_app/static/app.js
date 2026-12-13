@@ -201,13 +201,15 @@ async function showSetup() {
     </tbody></table>
     <h2>Add a model</h2>
     <form id="m-form">
-     <label>Name in the index<input name="name" required></label>
-     <label>Endpoint<select name="endpoint_id" required>${endpoints.map((e) => `<option value="${esc(e.endpoint_id)}">${esc(e.name)}</option>`).join("")}</select></label>
-     <label>Model name the endpoint expects<input name="served_model_name" required></label>
+     <label>Endpoint<select name="endpoint_id" id="m-endpoint" required>${endpoints.map((e) => `<option value="${esc(e.endpoint_id)}">${esc(e.name)}</option>`).join("")}</select></label>
+     <label>Model the endpoint offers <span id="m-offered-state"></span>
+      <select id="m-offered"><option value="">(loading ...)</option></select></label>
+     <label>Model name the endpoint expects<input name="served_model_name" id="m-served" required list="m-offered-list"><datalist id="m-offered-list"></datalist></label>
+     <label>Name in the index<input name="name" id="m-name" required></label>
      <div class="row"><label>Temperature<input name="temperature" type="number" step="0.05" min="0" max="2" value="1.0"></label>
       <label>top_p<input name="top_p" type="number" step="0.01" min="0.01" max="1" value="0.95"></label>
       <label>reasoning_effort<input name="reasoning_effort" placeholder="high (empty: none)"></label></div>
-     <div class="row"><label>Context tokens<input name="context_tokens" type="number" min="1" required value="131072"></label>
+     <div class="row"><label>Context tokens<input name="context_tokens" id="m-context" type="number" min="1" required value="131072"></label>
       <label>Card (deploy profile path, optional)<input name="card" placeholder="nvidia-rtx-pro-6000-blackwell/..."></label></div>
      <div><button class="primary" ${endpoints.length ? "" : "disabled title='add an endpoint first'"}>Add model</button></div></form></div>
   </div>`;
@@ -216,6 +218,38 @@ async function showSetup() {
     const body = convert(Object.fromEntries(new FormData(event.target)));
     try { await api(path, { method: "POST", body }); toast("Added."); route(); } catch (error) { toast(error.message, true); }
   });
+  // The models the chosen endpoint offers (GET {base_url}/models): pick one, or type a name.
+  const epSelect = document.getElementById("m-endpoint");
+  const offered = document.getElementById("m-offered");
+  const offeredState = document.getElementById("m-offered-state");
+  let offeredModels = [];
+  async function loadOffered() {
+    offeredModels = [];
+    offered.innerHTML = '<option value="">(loading ...)</option>';
+    offeredState.innerHTML = '<span class="spinner"></span>';
+    if (!epSelect.value) { offered.innerHTML = '<option value="">(add an endpoint first)</option>'; offeredState.textContent = ""; return; }
+    try {
+      offeredModels = await api(`/api/endpoints/${encodeURIComponent(epSelect.value)}/models`);
+      offered.innerHTML = `<option value="">${offeredModels.length ? `choose (${offeredModels.length} offered)` : "(the endpoint lists no models)"}</option>` +
+        offeredModels.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}${m.context_tokens ? ` · ${m.context_tokens} ctx` : ""}</option>`).join("");
+      document.getElementById("m-offered-list").innerHTML = offeredModels.map((m) => `<option value="${esc(m.id)}">`).join("");
+      offeredState.textContent = "";
+    } catch (error) {
+      offered.innerHTML = '<option value="">(could not list: type the name below)</option>';
+      offeredState.innerHTML = `<span class="state error" title="${esc(error.message)}">${esc(error.message.slice(0, 160))}</span>`;
+    }
+  }
+  offered.addEventListener("change", () => {
+    const m = offeredModels.find((x) => x.id === offered.value);
+    if (!m) return;
+    document.getElementById("m-served").value = m.id;
+    const name = document.getElementById("m-name");
+    if (!name.value || name.dataset.auto) { name.value = m.id.split("/").pop(); name.dataset.auto = "1"; }
+    if (m.context_tokens) document.getElementById("m-context").value = m.context_tokens;
+  });
+  document.getElementById("m-name").addEventListener("input", (e) => delete e.target.dataset.auto);
+  epSelect.addEventListener("change", loadOffered);
+  loadOffered();
   submit("ep-form", "/api/endpoints", (b) => b);
   submit("m-form", "/api/models", (b) => ({
     ...b,

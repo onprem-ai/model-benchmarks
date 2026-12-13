@@ -54,13 +54,15 @@ async def client(tmp_path, work):
     task = asyncio.create_task(lifespan())
     await started.wait()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://app") as c:
+        c.app_store = app.state.store
         yield c
     stop.set()
     await task
 
 
 async def add_model(client) -> str:
-    ep = (await client.post("/api/endpoints", json={"name": "gw", "base_url": "http://gw/v1/", "api_key": "sk-secret"})).json()
+    respx.get("http://gw/v1/models").mock(return_value=httpx.Response(200, json={"data": [{"id": "org/model-a"}]}))
+    ep =(await client.post("/api/endpoints", json={"name": "gw", "base_url": "http://gw/v1/", "api_key": "sk-secret"})).json()
     assert "api_key" not in ep and ep["base_url"] == "http://gw/v1"
     m = await client.post("/api/models", json={"name": "model a", "endpoint_id": ep["endpoint_id"], "served_model_name": "org/model-a",
                                                "temperature": 0.6, "top_p": 0.95, "reasoning_effort": "high", "context_tokens": 131072})
@@ -177,6 +179,33 @@ async def test_harbor_down_keeps_last_known_state(client):
     d = (await client.get(f"/api/runs/{run_id}")).json()
     assert d["harbor_error"] and "unreachable" in d["harbor_error"] and d["run"]["state"] == "queued"
     assert (await client.get("/api/index")).status_code == 200
+
+
+@respx.mock
+async def test_endpoint_models_lists_what_the_endpoint_offers(client):
+    route = respx.get("http://gw/v1/models").mock(return_value=httpx.Response(200, json={"object": "list", "data": [
+        {"id": "org/model-b", "owned_by": "vllm", "max_model_len": 262144}, {"id": "org/model-a"}]}))
+    ep = (await client.post("/api/endpoints", json={"name": "gw", "base_url": "http://gw/v1", "api_key": "sk-secret"})).json()
+    r =await client.get(f"/api/endpoints/{ep['endpoint_id']}/models")
+    assert r.json() == [{"id": "org/model-a", "context_tokens": None, "owned_by": None},
+                        {"id": "org/model-b", "context_tokens": 262144, "owned_by": "vllm"}]
+    assert route.calls[0].request.headers["Authorization"] == "Bearer sk-secret"
+    respx.get("http://gw/v1/models").mock(side_effect=httpx.ConnectError("refused"))
+    r = await client.get(f"/api/endpoints/{ep['endpoint_id']}/models")
+    assert r.status_code == 502 and "host.docker.internal" in r.json()["detail"]
+    assert (await client.get("/api/endpoints/ep-nope/models")).status_code == 404
+
+
+@respx.mock
+async def test_base_url_without_v1_is_corrected(client):
+    respx.get("https://gw.example/models").mock(return_value=httpx.Response(307))
+    respx.get("https://gw.example/v1/models").mock(return_value=httpx.Response(200, json={"data": [{"id": "m1"}]}))
+    ep = (await client.post("/api/endpoints", json={"name": "gw", "base_url": "https://gw.example/", "api_key": "k"})).json()
+    assert ep["base_url"] == "https://gw.example/v1"
+    # an endpoint stored without /v1 (added before, or down at the time) is corrected when its models are listed
+    await client.app_store.set_base_url(ep["endpoint_id"], "https://gw.example")
+    assert [m["id"] for m in (await client.get(f"/api/endpoints/{ep['endpoint_id']}/models")).json()] == ["m1"]
+    assert (await client.get("/api/endpoints")).json()[0]["base_url"] == "https://gw.example/v1"
 
 
 async def test_mcp_lists_the_api_as_tools(client):

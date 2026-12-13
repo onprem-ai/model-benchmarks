@@ -4,6 +4,7 @@ Every route is also an MCP tool (bench_app.mcp), so an agent and the dashboard u
 """
 from datetime import datetime
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -43,10 +44,54 @@ async def list_endpoints(request: Request) -> list[Endpoint]:
     return await ctx(request).store.endpoints()
 
 
+class DiscoveryFailed(Exception):
+    pass
+
+
+async def _model_list(http: httpx.AsyncClient, base: str, api_key: str) -> list[dict]:
+    url = f"{base}/models"
+    try:
+        response = await http.get(url, headers={"Authorization": f"Bearer {api_key}"})
+    except httpx.HTTPError as exc:
+        raise DiscoveryFailed(f"{url} could not be reached from the app container: {type(exc).__name__}: {exc}. "
+                              "localhost there is the container itself; use host.docker.internal for the host.") from exc
+    if response.status_code >= 400:
+        raise DiscoveryFailed(f"{url} answered {response.status_code}: {response.text[:500]}")
+    try:
+        items = response.json()["data"]
+        assert isinstance(items, list)
+        return items
+    except (ValueError, KeyError, TypeError, AssertionError) as exc:
+        raise DiscoveryFailed(f"{url} did not return an OpenAI model list (status {response.status_code}): "
+                              f"{response.text[:300]}") from exc
+
+
+async def discover(base_url: str, api_key: str) -> tuple[str, list[dict]]:
+    """The base URL that answers the OpenAI model list (the given one, else with /v1 added) and its models."""
+    base = base_url.rstrip("/")
+    async with httpx.AsyncClient(timeout=20) as http:
+        try:
+            return base, await _model_list(http, base, api_key)
+        except DiscoveryFailed as first:
+            if base.endswith("/v1"):
+                raise
+            try:
+                return f"{base}/v1", await _model_list(http, f"{base}/v1", api_key)
+            except DiscoveryFailed:
+                raise first from None
+
+
 @router.post("/endpoints", summary="Add an API under test", response_model=Endpoint, status_code=201)
 async def add_endpoint(body: EndpointCreate, request: Request) -> Endpoint:
-    """Adds an OpenAI-compatible API. The key goes to a file only the app reads; no route returns it."""
-    return await ctx(request).store.add_endpoint(body.name, body.base_url, body.api_key)
+    """Adds an OpenAI-compatible API. The key goes to a file only the app reads; no route returns it.
+    A base URL without /v1 gets it when only {base_url}/v1/models answers. An endpoint that does not answer
+    is still added (it may be started later); its model list then says why."""
+    base = body.base_url.rstrip("/")
+    try:
+        base, _ = await discover(base, body.api_key)
+    except DiscoveryFailed:
+        pass
+    return await ctx(request).store.add_endpoint(body.name, base, body.api_key)
 
 
 class ModelCreate(BaseModel):
@@ -63,6 +108,35 @@ class ModelCreate(BaseModel):
 @router.get("/models", summary="List the models under test", response_model=list[Model])
 async def list_models(request: Request) -> list[Model]:
     return await ctx(request).store.models()
+
+
+class OfferedModel(BaseModel):
+    id: str = Field(description="the model name to send in requests")
+    context_tokens: int | None = Field(default=None, description="context length, if the endpoint reports it (vLLM: max_model_len)")
+    owned_by: str | None = None
+
+
+@router.get("/endpoints/{endpoint_id}/models", summary="List the models an endpoint offers",
+            response_model=list[OfferedModel])
+async def endpoint_models(endpoint_id: str, request: Request) -> list[OfferedModel]:
+    """Asks the endpoint (GET {base_url}/models, the OpenAI model list) with its key. If the base URL lacks /v1
+    and {base_url}/v1/models answers, the endpoint's base URL is corrected to the /v1 form (the agents need it)."""
+    store = ctx(request).store
+    endpoint = await store.endpoint(endpoint_id)
+    if endpoint is None:
+        raise HTTPException(404, f"endpoint {endpoint_id} does not exist")
+    try:
+        base, items = await discover(endpoint.base_url, store.api_key(endpoint_id))
+    except DiscoveryFailed as exc:
+        raise HTTPException(502, str(exc)) from exc
+    if base != endpoint.base_url:
+        await store.set_base_url(endpoint_id, base)
+    offered = []
+    for item in items:
+        context = item.get("max_model_len") or item.get("context_length") or item.get("context_window")
+        offered.append(OfferedModel(id=item["id"], context_tokens=context if isinstance(context, int) and context > 0 else None,
+                                    owned_by=item.get("owned_by")))
+    return sorted(offered, key=lambda m: m.id)
 
 
 @router.post("/models", summary="Add a model under test", response_model=Model, status_code=201)
