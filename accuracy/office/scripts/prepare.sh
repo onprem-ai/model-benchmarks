@@ -68,9 +68,13 @@ prepare_spreadsheetbench() {
   copy_tasks "$(harbor_datasets)" spreadsheetbench-verified spreadsheetbench-verified150.txt spreadsheetbench-verified150
   # harbor-datasets leaves the network open. An agent with internet finds the benchmark's public repository
   # and its answer files (seen in a run). Close it for the agent; the verifier keeps it (its test.sh installs
-  # LibreOffice with apt). The model calls do not go through the task container.
+  # LibreOffice with apt). The model calls do not go through the task container. Without network, terminus-2
+  # cannot install tmux and asciinema at setup, so the image gets them at build time.
   local d
   for d in "$office"/spreadsheetbench-verified150/*/; do
+    grep -q '^FROM ' "$d/environment/Dockerfile" || { echo "$d: no Dockerfile FROM" >&2; exit 1; }
+    printf '%s\n' 'RUN apt-get update && apt-get install -y --no-install-recommends tmux asciinema && \' \
+      '    apt-get clean && rm -rf /var/lib/apt/lists/*' >> "$d/environment/Dockerfile"
     python3 -I -c 'import re, sys
 p = sys.argv[1]; text = open(p).read()
 if "network_mode" in text or "allow_internet" in text:
@@ -152,7 +156,7 @@ prepare_legalbench_rag() {
   cp "$here/images/legalbench-rag/Dockerfile" "$here/images/legalbench-rag/cite" "$ctx/"
   cp -R "$dl/data/corpus" "$ctx/corpus"
   local image
-  image="legalbench-rag-corpus:$(shasum -a 256 "$here/legalbench-rag-data.sha256" | cut -c1-12)"
+  image="legalbench-rag-corpus:$(tree_tag "$ctx")"
   docker build --quiet --tag "$image" "$ctx" >/dev/null
   python3 -I "$here/adapters/legalbench_rag.py" generate "$dl/data" "$here/tasks/legalbench-rag100.txt" \
     "$office/legalbench-rag100" "$image"

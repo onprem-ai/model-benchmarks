@@ -5,7 +5,7 @@ FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d150
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 python3-pip libreoffice-writer libreoffice-calc tesseract-ocr imagemagick \
-      fonts-dejavu-core ca-certificates && \
+      fonts-dejavu-core ca-certificates tmux asciinema && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /tmp/requirements.txt
 RUN pip3 install --no-cache-dir --break-system-packages -r /tmp/requirements.txt && rm /tmp/requirements.txt
