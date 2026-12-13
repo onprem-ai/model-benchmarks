@@ -47,6 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings, app.state.store, app.state.harbor = settings, store, harbor
         app.state.bench = holder["bench"] = bench = Bench(settings, store, harbor)
         app.state.relay = bench.relay = relay.Relay(bench)
+        await bench.backfill_benchmark_sizes()
         scheduler = asyncio.create_task(_advance_index_runs(bench, settings.index_interval_sec))
         try:
             async with mcp.session_manager.run():

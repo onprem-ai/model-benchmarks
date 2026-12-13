@@ -106,6 +106,26 @@ async def test_calls_without_a_trial_session_are_matched_by_the_task_instruction
 
 
 @respx.mock
+async def test_a_test_run_is_not_an_index_result(client):
+    mock_harbor()
+    respx.post(f"{HARBOR}/jobs/submit").mock(side_effect=[httpx.Response(200, json={"job_id": f"job-{i}"})
+                                                           for i in range(2)])
+    respx.get(url__regex=rf"{HARBOR}/jobs/job-\d").mock(
+        return_value=httpx.Response(200, json={"job": job(state="finished", finished=1)}))
+    await setup_model(client)
+    _, test = await call(client, "start_run", model="model-a", benchmark="ob", limit=1)
+    assert test["partial"] is True and test["n_benchmark_tasks"] == 3
+    rows = (await client.get("/api/index")).json()
+    cell = next(c for c in rows[0]["cells"] if c["benchmark_key"] == "ob")
+    assert cell["run"] is None and cell["n_tests"] == 1 and cell["latest_test"]["partial"] is True
+    _, full = await call(client, "start_run", model="model-a", benchmark="ob")
+    assert full["partial"] is False
+    rows = (await client.get("/api/index")).json()
+    cell = next(c for c in rows[0]["cells"] if c["benchmark_key"] == "ob")
+    assert cell["run"]["run_id"] == full["run_id"]
+
+
+@respx.mock
 async def test_index_run_runs_the_prepared_benchmarks_one_after_the_other(client):
     mock_harbor()
     await setup_model(client)

@@ -164,6 +164,8 @@ class RunStatus(BaseModel):
     state: str
     concurrency: int | None = Field(description="tasks at once now")
     n_tasks: int
+    n_benchmark_tasks: int | None = Field(default=None, description="tasks of the whole benchmark")
+    partial: bool = Field(default=False, description="a test run over part of the benchmark: its score is not an index result")
     queued: int
     running: int
     finished: int
@@ -251,9 +253,11 @@ class TaskPeek(BaseModel):
 
 class IndexCell(BaseModel):
     benchmark_key: str
-    run: Run | None = Field(description="the latest run with the benchmark's own agent; none: never run")
+    run: Run | None = Field(description="the latest full run (all tasks) with the benchmark's own agent; none: never run")
     n_runs: int
     n_checks: int = Field(description="runs with another agent (oracle, nop): checks of the task set, not results")
+    n_tests: int = Field(default=0, description="partial runs (limit or tasks): tests, not results")
+    latest_test: Run | None = None
 
 
 class IndexRow(BaseModel):
@@ -297,6 +301,7 @@ class IndexRunStatus(BaseModel):
     state: str = Field(description="running, finished or cancelled")
     concurrency: int
     task_limit: int | None
+    test: bool = Field(description="a test of the whole index (task_limit): its runs are test runs, not index results")
     items: list[IndexItem] = Field(description="the benchmarks in the order they run")
     current: str | None = Field(description="benchmark key of the run going now")
     done: int = Field(description="benchmarks finished, cancelled or skipped")
@@ -638,6 +643,7 @@ class Bench:
             raise BenchError(409, f"{exc}. {self._prepare_hint(b)}") from exc
         if agent is None and (problem := self._network_problem(b, agent_networks(b, self.settings, names))):
             raise BenchError(409, problem)
+        n_benchmark = len(names)
         if tasks:
             unknown = sorted(set(tasks) - set(names))
             if unknown:
@@ -667,7 +673,7 @@ class Bench:
             raise _harbor_failed(exc) from exc
         run = Run(run_id=run_id, model_id=m.model_id, benchmark_key=b.key, agent=kind, harbor_job_id=job_id,
                   n_tasks=len(names), state="queued", n_finished=0, n_errors=0, score=None, created_at=now(),
-                  finished_at=None, index_run_id=index_run_id, relay_token=relay_token)
+                  finished_at=None, index_run_id=index_run_id, relay_token=relay_token, n_benchmark_tasks=n_benchmark)
         await self.store.add_run(run)
         return await self.status(run_id)
 
@@ -708,7 +714,8 @@ class Bench:
     async def _status(self, run: Run) -> RunStatus:
         model = await self.store.model(run.model_id)
         b = BY_KEY[run.benchmark_key]
-        base = dict(run_id=run.run_id, model=model.name, benchmark=b.key, agent=run.agent, n_tasks=run.n_tasks)
+        base = dict(run_id=run.run_id, model=model.name, benchmark=b.key, agent=run.agent, n_tasks=run.n_tasks,
+                    n_benchmark_tasks=run.n_benchmark_tasks, partial=run.partial)
         try:
             run, job, rows = await self._read(run)
         except BenchError as exc:
@@ -736,6 +743,9 @@ class Bench:
             error_types=errors, running_tasks=running[:20], recent=recent, elapsed_sec=_age(job.get("started_at")),
             eta_sec=round(eta) if eta else None)
         status.hint = self._hint(status)
+        if status.partial and status.hint is None:
+            status.hint = (f"a test run over {run.n_tasks} of {run.n_benchmark_tasks} tasks: its score is not an index "
+                           "result; start_run without limit or tasks for one")
         if run.relay_token:
             s = await self.llm_stats(run.run_id)
             status.llm = LlmBrief(in_flight=s.in_flight, tok_s_now=s.tok_s_now, ttft_p50_sec=s.ttft_p50_sec,
@@ -887,6 +897,15 @@ class Bench:
         ir.state, ir.finished_at = "finished", now()
         await self.store.update_index_run(ir)
 
+    async def backfill_benchmark_sizes(self) -> None:
+        """Runs from before n_benchmark_tasks: the size of the benchmark's prepared task set."""
+        for r in await self.store.runs():
+            if r.n_benchmark_tasks is None and r.benchmark_key in BY_KEY:
+                try:
+                    await self.store.set_benchmark_tasks(r.run_id, len(task_names(BY_KEY[r.benchmark_key], self.settings)))
+                except TaskSetMissing:
+                    pass
+
     async def advance_index_runs(self) -> None:
         for ir in await self.store.index_runs():
             if ir.state == "running":
@@ -911,7 +930,8 @@ class Bench:
                                        state="cancelled" if ir.state == "cancelled" else "pending"))
         current = next((i.benchmark for i in items if i.state in ACTIVE), None)
         status = IndexRunStatus(index_run_id=ir.index_run_id, model=model.name, state=ir.state,
-                                concurrency=ir.concurrency, task_limit=ir.task_limit, items=items, current=current,
+                                concurrency=ir.concurrency, task_limit=ir.task_limit, test=ir.task_limit is not None,
+                                items=items, current=current,
                                 done=sum(1 for i in items if i.state in ("finished", "cancelled", "skipped")),
                                 created_at=ir.created_at, finished_at=ir.finished_at)
         if current:
@@ -1084,10 +1104,12 @@ class Bench:
             runs = await self.store.runs(model.model_id)
             cells = []
             for b in BENCHMARKS:
-                mine = [r for r in runs if r.benchmark_key == b.key and r.agent == b.agent]
+                mine = [r for r in runs if r.benchmark_key == b.key and r.agent == b.agent and not r.partial]
                 latest = await self.refresh(mine[0]) if mine else None
                 checks = sum(1 for r in runs if r.benchmark_key == b.key and r.agent != b.agent)
-                cells.append(IndexCell(benchmark_key=b.key, run=latest, n_runs=len(mine), n_checks=checks))
+                tests = [r for r in runs if r.benchmark_key == b.key and r.agent == b.agent and r.partial]
+                cells.append(IndexCell(benchmark_key=b.key, run=latest, n_runs=len(mine), n_checks=checks,
+                                       n_tests=len(tests), latest_test=tests[0] if tests else None))
             rows.append(IndexRow(model=model, cells=cells,
                                  complete=sum(1 for c in cells if c.run and c.run.state == "finished")))
         return rows
@@ -1104,7 +1126,9 @@ class Bench:
             for c in row.cells:
                 r = c.run
                 if r is None:
-                    cells[c.benchmark_key] = "-"
+                    t = c.latest_test
+                    cells[c.benchmark_key] = "-" if t is None else (
+                        f"- (test {t.state} {t.n_finished}/{t.n_tasks} of {t.n_benchmark_tasks}, {t.run_id})")
                 elif r.state in ACTIVE:
                     cells[c.benchmark_key] = f"{r.state} {r.n_finished}/{r.n_tasks} ({r.run_id})"
                 else:

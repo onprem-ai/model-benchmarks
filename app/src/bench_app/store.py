@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import aiosqlite
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS endpoints (
@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS index_runs (
 );
 """
 # columns added after the first release: (table, column, type)
-MIGRATIONS = [("runs", "relay_token", "TEXT"), ("runs", "index_run_id", "TEXT")]
+MIGRATIONS = [("runs", "relay_token", "TEXT"), ("runs", "index_run_id", "TEXT"),
+              ("runs", "n_benchmark_tasks", "INTEGER")]
 
 
 def now() -> str:
@@ -121,8 +122,15 @@ class Run(BaseModel):
     created_at: str
     finished_at: str | None
     index_run_id: str | None = Field(default=None, description="the index run this run belongs to, if any")
+    n_benchmark_tasks: int | None = Field(default=None, description="tasks of the whole benchmark")
     # what the run's agents use as API key for the app's model relay; never returned
     relay_token: str | None = Field(default=None, exclude=True)
+
+    @computed_field(description="the run covers only part of the benchmark (limit or tasks): a test run, whose score "
+                                "is not an index result")
+    @property
+    def partial(self) -> bool:
+        return self.n_benchmark_tasks is not None and self.n_tasks < self.n_benchmark_tasks
 
 
 class IndexRun(BaseModel):
@@ -232,7 +240,7 @@ class Store:
 
     # runs
     async def add_run(self, run: Run) -> None:
-        fields = {**run.model_dump(), "relay_token": run.relay_token}
+        fields = {**run.model_dump(exclude={"partial"}), "relay_token": run.relay_token}
         await self._write(f"INSERT INTO runs ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))})",
                           tuple(fields.values()))
 
@@ -246,6 +254,9 @@ class Store:
         rows = await self._rows("SELECT * FROM index_runs ORDER BY created_at DESC")
         return [IndexRun(**{**r, "benchmarks": json.loads(r["benchmarks"]), "skipped": json.loads(r["skipped"])})
                 for r in rows]
+
+    async def set_benchmark_tasks(self, run_id: str, n: int) -> None:
+        await self._write("UPDATE runs SET n_benchmark_tasks = ? WHERE run_id = ?", (n, run_id))
 
     async def update_index_run(self, ir: IndexRun) -> None:
         await self._write("UPDATE index_runs SET state = ?, skipped = ?, finished_at = ? WHERE index_run_id = ?",

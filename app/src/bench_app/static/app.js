@@ -9,6 +9,10 @@ let benchmarks = [];
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const pct = (v) => (v === null || v === undefined ? "–" : (100 * v).toFixed(1) + "%");
 const ACTIVE = new Set(["queued", "running", "paused", "cancelling"]);
+// A test run covers part of a benchmark (limit or tasks): "test done", never "finished" as if the benchmark were.
+const runLabel = (r) => (r.partial ? (r.state === "finished" ? "test done" : `test ${r.state}`) : r.state);
+const runBadge = (r) => `<span class="state ${esc(r.state)}">${esc(runLabel(r))}</span>`;
+const ofTasks = (r) => `${r.n_finished}/${r.n_tasks}${r.partial ? ` <span class="muted">of ${r.n_benchmark_tasks}</span>` : ""}`;
 
 function toast(message, bad = false) {
   const t = document.getElementById("toast");
@@ -66,7 +70,8 @@ async function showIndex() {
       const cell = row.cells.find((c) => c.benchmark_key === b.key);
       const run = cell && cell.run;
       if (!run) {
-        const checks = cell && cell.n_checks ? ` · <a href="#/runs">${cell.n_checks} check run${cell.n_checks > 1 ? "s" : ""}</a>` : "";
+        const checks = (cell && cell.n_checks ? ` · <a href="#/runs">${cell.n_checks} check run${cell.n_checks > 1 ? "s" : ""}</a>` : "") +
+          (cell && cell.latest_test ? ` · <a href="#/run/${esc(cell.latest_test.run_id)}" title="the latest: ${esc(runLabel(cell.latest_test))} ${cell.latest_test.n_finished}/${cell.latest_test.n_tasks} of ${cell.latest_test.n_benchmark_tasks} tasks">${cell.n_tests} test run${cell.n_tests > 1 ? "s" : ""}</a>` : "");
         html += `<td class="cell empty"><div class="score">·</div><div class="meta">not run${checks}</div>
           <button class="small" data-start="${esc(row.model.model_id)}" data-bench="${esc(b.key)}">Start</button></td>`;
         continue;
@@ -76,7 +81,7 @@ async function showIndex() {
       const done = run.n_tasks ? (100 * run.n_finished) / run.n_tasks : 0;
       html += `<td class="cell"><a href="#/run/${esc(run.run_id)}" style="color:inherit">
         <div class="score">${pct(run.score)}</div>
-        <div class="meta"><span class="state ${esc(run.state)}">${esc(run.state)}</span> ${run.n_finished}/${run.n_tasks}${run.n_errors ? ` · ${run.n_errors} err` : ""}</div>
+        <div class="meta">${runBadge(run)} ${run.n_finished}/${run.n_tasks}${run.n_errors ? ` · ${run.n_errors} err` : ""}</div>
         ${active ? `<div class="bar"><span style="width:${done.toFixed(1)}%"></span></div>` : ""}</a>
         ${active ? "" : `<button class="small" data-start="${esc(row.model.model_id)}" data-bench="${esc(b.key)}">Run again</button>`}
         </td>`;
@@ -90,12 +95,12 @@ async function showIndex() {
     for (const x of shown) {
       anyActive ||= x.state === "running";
       const items = x.items.map((i) => {
-        const label = `${esc(i.benchmark)} ${i.state === "skipped" ? "skipped" : i.score !== null && i.score !== undefined ? pct(i.score) : esc(i.state)}`;
+        const label = `${esc(i.benchmark)} ${i.state === "skipped" ? "skipped" : i.score !== null && i.score !== undefined ? pct(i.score) : esc(i.state)}${x.test && i.n_tasks ? ` (${i.n_tasks} tasks)` : ""}`;
         const body = `<span class="state ${esc(i.state === "pending" ? "" : i.state === "skipped" ? "error" : i.state)}" title="${esc(i.note || i.title)}">${label}</span>`;
         return i.run_id ? `<a href="#/run/${esc(i.run_id)}">${body}</a>` : body;
       }).join(" ");
       html += `<tr><td>${esc(x.model)}${x.task_limit ? ` <span class="muted">(first ${x.task_limit} tasks each)</span>` : ""}</td>
-        <td><span class="state ${esc(x.state)}">${esc(x.state)}</span> ${x.done}/${x.items.length}</td><td>${items}</td>
+        <td><span class="state ${esc(x.state)}">${esc(x.test ? (x.state === "finished" ? "test done" : `test ${x.state}`) : x.state)}</span> ${x.done}/${x.items.length} benchmarks</td><td>${items}</td>
         <td>${x.state === "running" ? `<button class="small danger" data-cancel-index="${esc(x.index_run_id)}">Cancel</button>` : ""}</td></tr>`;
     }
     html += `</tbody></table></div>`;
@@ -149,7 +154,7 @@ async function showRuns() {
     const b = benchmarks.find((x) => x.key === r.benchmark_key);
     html += `<tr><td class="mono"><a href="#/run/${esc(r.run_id)}">${esc(r.created_at)}</a></td><td>${esc(name[r.model_id])}</td>
       <td>${esc(b ? b.title : r.benchmark_key)}</td><td class="mono">${esc(r.agent)}</td>
-      <td><span class="state ${esc(r.state)}">${esc(r.state)}</span></td><td>${r.n_finished}/${r.n_tasks}</td><td class="mono">${pct(r.score)}</td></tr>`;
+      <td>${runBadge(r)}</td><td>${ofTasks(r)}</td><td class="mono">${pct(r.score)}</td></tr>`;
   }
   if (!runs.length) html += `<tr><td colspan="7" class="muted">No runs yet.</td></tr>`;
   view.innerHTML = html + "</tbody></table></div>";
@@ -164,13 +169,14 @@ async function showRun(runId) {
   const c = d.counts || {};
   let html = `<div class="row" style="justify-content:space-between">
     <div><h1>${esc(d.benchmark.title)} <span class="muted">·</span> ${esc(d.model.name)}</h1>
-    <p class="sub"><span class="state ${esc(r.state)}">${esc(r.state)}</span> agent <span class="mono">${esc(r.agent)}</span> · run <span class="mono">${esc(r.run_id)}</span> · Harbor job <span class="mono">${esc(r.harbor_job_id)}</span></p></div>
+    <p class="sub">${runBadge(r)} agent <span class="mono">${esc(r.agent)}</span> · run <span class="mono">${esc(r.run_id)}</span> · Harbor job <span class="mono">${esc(r.harbor_job_id)}</span></p></div>
     <div class="row"><a class="btn" href="/static/live.html?run=${encodeURIComponent(r.run_id)}" target="_blank">Live view</a>
     ${config.viewer_url ? `<a class="btn" href="${esc(config.viewer_url)}" target="_blank">Transcripts</a>` : ""}</div></div>`;
   if (d.harbor_error) html += `<div class="note err">Harbor could not be read: ${esc(d.harbor_error)}. The figures below are the last ones seen.</div>`;
   if (d.benchmark.note) html += `<div class="note">${esc(d.benchmark.note)}</div>`;
+  if (r.partial) html += `<div class="note">Test run: ${r.n_tasks} of the benchmark's ${r.n_benchmark_tasks} tasks. Its score covers only these tasks and is not an index result.</div>`;
   html += `<div class="kpis">
-    <div class="kpi"><b>${pct(r.score)}</b><span>score (all ${r.n_tasks} tasks)</span></div>
+    <div class="kpi"><b>${pct(r.score)}</b><span>${r.partial ? `score of these ${r.n_tasks} tasks (test)` : `score (all ${r.n_tasks} tasks)`}</span></div>
     <div class="kpi"><b>${r.n_finished}/${r.n_tasks}</b><span>finished</span></div>
     <div class="kpi"><b>${c.n_running ?? "–"}</b><span>running now</span></div>
     <div class="kpi"><b>${(c.n_queued ?? 0) + (c.n_paused ?? 0)}</b><span>waiting</span></div>
