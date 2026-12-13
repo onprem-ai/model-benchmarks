@@ -4,7 +4,6 @@ Every benchmark is a prepared Harbor task set on the host (accuracy/office/scrip
 accuracy/host/prepare_datasets.sh) plus the agent that runs it, as accuracy/host/run_job.sh runs it from
 the command line. The job configuration below is what `harbor job init` writes for the same flags.
 """
-import json
 import tomllib
 from pathlib import Path
 from typing import Literal
@@ -129,8 +128,9 @@ def agent_config(kind: AgentKind, model: ModelSettings, api_key: str) -> dict:
         registry = {name: {"max_tokens": MAX_OUTPUT_TOKENS, "max_input_tokens": model.context_tokens,
                            "input_cost_per_token": 0, "output_cost_per_token": 0,
                            "litellm_provider": "openai", "mode": "chat"}}
-        kwargs = {"version": "2.4.6", "litellm_model_registry": json.dumps(registry),
-                  "config": json.dumps({"model": {"model_kwargs": model_kwargs}})}
+        # objects, not JSON text: harbor serve validates the kwargs as they are (the CLI's --ak parses JSON first)
+        kwargs = {"version": "2.4.6", "litellm_model_registry": registry,
+                  "config": {"model": {"model_kwargs": model_kwargs}}}
         if effort:
             kwargs["reasoning_effort"] = effort
         env = {"OPENAI_API_KEY": api_key, "OPENAI_API_BASE": model.base_url, "OPENAI_BASE_URL": model.base_url}

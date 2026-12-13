@@ -46,6 +46,10 @@ volume and is never returned by any route.
 1. Prepare the task sets on the host (see `accuracy/README.md`): the office sets with
    `accuracy/office/scripts/prepare.sh`, the coding sets with `accuracy/host/prepare_datasets.sh`.
    A benchmark whose set is missing cannot start; the app says which set and which script.
+   `prepare_datasets.sh` needs the `harbor` CLI. A host without it can use the harbor container (the work
+   directory has the same path there) for the downloads, then run the script for the rest:
+   `docker exec bench-app-harbor-1 harbor datasets download <dataset> -o "$ACB_WORK_DIR/datasets"` for each
+   of the four datasets the script names.
 2. Put the Harbor fork next to this repository (`../harbor` from the repository root), or set
    `HARBOR_SRC` to its path.
 3. Start:
