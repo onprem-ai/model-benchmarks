@@ -1,0 +1,814 @@
+"""Everything the app does, once. The MCP tools (tools.py, the primary interface: the main user is an agent)
+and the REST API for the dashboard (api.py) are both thin layers over this.
+
+Rules for what comes back: compact (a 150-task run does not dump 150 rows unless asked), named (models by name,
+benchmarks by key), and every error says what to do next.
+"""
+import asyncio
+import json
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+from pydantic import BaseModel, Field
+
+from bench_app.benchmarks import (BENCHMARKS, BY_KEY, AgentKind, Benchmark, ModelSettings, TaskSetMissing, agent_networks,
+                                  job_config, task_names)
+from bench_app.config import Settings
+from bench_app.harbor import Harbor, HarborError
+from bench_app.store import Endpoint, Model, Run, Store, new_id, now
+
+ACTIVE = {"queued", "running", "paused", "cancelling"}
+MAX_WAIT_SEC = 300
+
+
+class BenchError(Exception):
+    """A refused or failed request; the message says what to do next. status: the HTTP status for the REST API."""
+
+    def __init__(self, status: int, message: str):
+        self.status = status
+        super().__init__(message)
+
+
+def _harbor_failed(exc: HarborError) -> BenchError:
+    return BenchError(exc.status if exc.status and 400 <= exc.status < 500 else 502, str(exc))
+
+
+def _ts(value) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+def _age(value) -> float | None:
+    t = _ts(value)
+    return round((datetime.now(UTC) - t).total_seconds(), 1) if t else None
+
+
+def _clip(text: str | None, limit: int, from_end: bool = False) -> str | None:
+    if text is None or len(text) <= limit:
+        return text
+    return ("…" + text[-limit:]) if from_end else (text[:limit] + "…")
+
+
+# ---------------------------------------------------------------- result shapes
+
+class BenchmarkInfo(BaseModel):
+    key: str = Field(description="what start_run takes")
+    id: str = Field(description="the benchmark id of the result files")
+    suite: str
+    title: str
+    agent: str = Field(description="the agent the benchmark runs with")
+    prepared: bool = Field(description="the task set is on this host and fit to run; a benchmark that is not cannot start")
+    n_tasks: int | None = Field(description="tasks of a full run")
+    agent_network: dict[str, int] | None = Field(default=None, description="how many tasks give the agent which network (no-network, allowlist, public)")
+    problem: str | None = Field(default=None, description="why it cannot start, and how to fix it")
+    note: str | None = None
+
+
+class OfferedModel(BaseModel):
+    id: str = Field(description="the model name to send in requests (served_model_name of add_model)")
+    context_tokens: int | None = Field(default=None, description="context length, if the endpoint reports it (vLLM: max_model_len)")
+    owned_by: str | None = None
+
+
+class EndpointAdded(BaseModel):
+    endpoint: Endpoint
+    offered_models: list[OfferedModel] = Field(default_factory=list)
+    models_error: str | None = Field(default=None, description="why the model list could not be read; the endpoint is kept")
+
+
+class ModelCheck(BaseModel):
+    ok: bool
+    model: str
+    latency_sec: float | None = None
+    reply: str | None = Field(default=None, description="what the model answered (clipped)")
+    reasoning_chars: int = Field(default=0, description="length of reasoning_content/reasoning in the answer, if any")
+    finish_reason: str | None = None
+    usage: dict | None = None
+    sent: dict = Field(description="the request parameters sent (no key)")
+    error: str | None = Field(default=None, description="the endpoint's error, verbatim (clipped)")
+
+
+class TaskRow(BaseModel):
+    task: str
+    rollout_id: str
+    state: str
+    phase: str | None
+    reward: float | None
+    error_type: str | None
+    attempts: int = Field(description="1, or more after retries")
+    started_at: str | None
+    finished_at: str | None
+    duration_sec: float | None = None
+
+
+class RunningTask(BaseModel):
+    task: str
+    phase: str | None
+    running_sec: float | None
+
+
+class RunStatus(BaseModel):
+    run_id: str
+    model: str
+    benchmark: str
+    agent: str
+    state: str
+    concurrency: int | None = Field(description="tasks at once now")
+    n_tasks: int
+    queued: int
+    running: int
+    finished: int
+    errors: int = Field(description="finished tasks whose latest attempt ended in an error (no answer judged)")
+    solved: int = Field(description="finished tasks with reward 1")
+    score: float | None = Field(description="solved share of all tasks: the index figure (unfinished counts 0)")
+    score_of_finished: float | None = Field(description="mean reward of the finished tasks: where the score is heading")
+    error_types: dict[str, int] = Field(default_factory=dict)
+    running_tasks: list[RunningTask] = Field(default_factory=list)
+    recent: list[TaskRow] = Field(default_factory=list, description="the last finished tasks, newest first")
+    elapsed_sec: float | None = None
+    eta_sec: float | None = Field(default=None, description="rough: remaining tasks x mean task time / concurrency")
+    changed: bool | None = Field(default=None, description="with wait_seconds: whether anything changed while waiting")
+    harbor_error: str | None = None
+    hint: str | None = Field(default=None, description="the next useful step, if one stands out")
+
+
+class RunDetail(BaseModel):
+    """For the dashboard: the run with all its tasks."""
+    run: Run
+    benchmark: Benchmark
+    model: Model
+    concurrency: int | None
+    counts: dict[str, int] = Field(default_factory=dict)
+    tasks: list[TaskRow] = Field(default_factory=list)
+    error_types: dict[str, int] = Field(default_factory=dict)
+    harbor_error: str | None = None
+
+
+class FileInfo(BaseModel):
+    path: str
+    bytes: int
+
+
+class TaskDetail(BaseModel):
+    run_id: str
+    task: str
+    latest: TaskRow
+    earlier_attempts: list[TaskRow] = Field(default_factory=list)
+    exception: str | None = Field(default=None, description="the end of exception.txt, if the attempt failed")
+    reward_file: str | None = Field(default=None, description="verifier/reward.txt")
+    verifier_output: str | None = Field(default=None, description="the end of verifier/test-stdout.txt")
+    agent_steps: int | None = Field(default=None, description="steps in agent/trajectory.json")
+    tokens: dict | None = Field(default=None, description="prompt/completion token totals so far")
+    last_step: str | None = Field(default=None, description="the agent's last message (clipped)")
+    files: list[FileInfo] = Field(default_factory=list, description="read any of them with read_task_file")
+    task_dir: str | None = Field(default=None, description="the attempt's directory on the host")
+
+
+class Step(BaseModel):
+    step: str
+    source: str | None
+    message: str | None
+    reasoning: str | None
+    commands: list[str] = Field(default_factory=list, description="keystrokes or tool calls the agent sent")
+    observation: str | None
+    tokens: dict | None
+
+
+class TaskSteps(BaseModel):
+    run_id: str
+    task: str
+    total_steps: int
+    steps: list[Step]
+
+
+class FileContent(BaseModel):
+    path: str
+    bytes: int
+    content: str
+    truncated: bool = Field(description="only part of the file is shown (see from_end)")
+
+
+class TaskPeek(BaseModel):
+    run_id: str
+    task: str
+    state: str
+    phase: str | None
+    terminal: str | None = Field(default=None, description="the end of the agent's terminal (terminus-2 only)")
+    last_step: str | None = None
+    agent_steps: int | None = None
+    note: str | None = None
+
+
+class IndexCell(BaseModel):
+    benchmark_key: str
+    run: Run | None = Field(description="the latest run with the benchmark's own agent; none: never run")
+    n_runs: int
+    n_checks: int = Field(description="runs with another agent (oracle, nop): checks of the task set, not results")
+
+
+class IndexRow(BaseModel):
+    model: Model
+    cells: list[IndexCell]
+    complete: int = Field(description="benchmarks with a finished run")
+
+
+class BenchmarkBrief(BaseModel):
+    key: str
+    title: str
+    agent: str
+    tasks: int | None = Field(description="tasks of a full run; none: not prepared")
+    prepare_with: str | None = Field(default=None, description="the script that prepares it, if it is not (list_benchmarks has the details)")
+
+
+class Overview(BaseModel):
+    harbor: str = Field(description="ok, or why harbor serve cannot be reached")
+    benchmarks: list[BenchmarkBrief]
+    endpoints: list[Endpoint]
+    models: list[Model]
+    index: list[dict] = Field(description="per model: benchmark key -> latest result ('63.3% finished', 'running 12/150', '-')")
+    active_runs: list[RunStatus]
+
+
+# ---------------------------------------------------------------- the service
+
+class Bench:
+    def __init__(self, settings: Settings, store: Store, harbor: Harbor):
+        self.settings, self.store, self.harbor = settings, store, harbor
+
+    @property
+    def harbor_files(self) -> Path:
+        return (self.settings.harbor_data_dir or self.settings.work_dir / "harbor-serve") / "files"
+
+    # ------------------------------------------------ resolving references
+    async def endpoint_ref(self, ref: str) -> Endpoint:
+        for e in await self.store.endpoints():
+            if ref in (e.endpoint_id, e.name):
+                return e
+        names = ", ".join(e.name for e in await self.store.endpoints()) or "none yet"
+        raise BenchError(404, f"no endpoint {ref!r}; endpoints: {names}. Add one with add_endpoint.")
+
+    async def model_ref(self, ref: str) -> Model:
+        models = await self.store.models()
+        for m in models:
+            if ref in (m.model_id, m.name):
+                return m
+        served = [m for m in models if m.served_model_name == ref]
+        if len(served) == 1:
+            return served[0]
+        names = ", ".join(m.name for m in models) or "none yet"
+        raise BenchError(404, f"no model {ref!r}; models: {names}. Add one with add_model.")
+
+    async def run_ref(self, ref: str) -> Run:
+        if ref == "latest":
+            runs = await self.store.runs()
+            if not runs:
+                raise BenchError(404, "no runs yet; start one with start_run")
+            return runs[0]
+        run = await self.store.run(ref)
+        if run is None:
+            raise BenchError(404, f"no run {ref!r}; list_runs shows the runs (or pass 'latest')")
+        return run
+
+    @staticmethod
+    def benchmark_ref(key: str) -> Benchmark:
+        b = BY_KEY.get(key) or next((x for x in BENCHMARKS if key in (x.id, x.title)), None)
+        if b is None:
+            raise BenchError(404, f"no benchmark {key!r}; keys: {', '.join(BY_KEY)}")
+        return b
+
+    # ------------------------------------------------ benchmarks
+    def benchmarks(self) -> list[BenchmarkInfo]:
+        out = []
+        for b in BENCHMARKS:
+            networks = None
+            try:
+                names = task_names(b, self.settings)
+                n, networks = len(names), agent_networks(b, self.settings, names)
+                problem = self._network_problem(b, networks)
+            except TaskSetMissing as exc:
+                n, problem = None, f"{exc}. {self._prepare_hint(b)}"
+            out.append(BenchmarkInfo(key=b.key, id=b.id, suite=b.suite, title=b.title, agent=b.agent,
+                                     prepared=problem is None, n_tasks=n, agent_network=networks, problem=problem,
+                                     note=b.note))
+        return out
+
+    def _network_problem(self, b: Benchmark, networks: dict[str, int]) -> str | None:
+        """Office tasks have public answers (repositories, datasets): an agent with internet can look them up."""
+        open_ = sum(n for mode, n in networks.items() if mode != "no-network")
+        if b.suite != "office" or not open_:
+            return None
+        return (f"{b.title}: {open_} tasks give the agent network access ({networks}); the answers are public, so "
+                f"a run would not be valid. {self._prepare_hint(b)} again: it closes the agent's network.")
+
+    @staticmethod
+    def _prepare_hint(b: Benchmark) -> str:
+        script = "accuracy/office/scripts/prepare.sh" if b.suite == "office" else "accuracy/host/prepare_datasets.sh"
+        return f"Prepare it on the host with {script} (see accuracy/README.md)."
+
+    # ------------------------------------------------ endpoints and models
+    async def _model_list(self, http: httpx.AsyncClient, base: str, api_key: str) -> list[dict]:
+        url = f"{base}/models"
+        try:
+            response = await http.get(url, headers={"Authorization": f"Bearer {api_key}"})
+        except httpx.HTTPError as exc:
+            raise BenchError(502, f"{url} could not be reached from the app container: {type(exc).__name__}: {exc}. "
+                                  "localhost there is the container itself; use host.docker.internal for the host.") from exc
+        if response.status_code >= 400:
+            raise BenchError(502, f"{url} answered {response.status_code}: {response.text[:500]}")
+        try:
+            items = response.json()["data"]
+            if not isinstance(items, list):
+                raise TypeError
+            return items
+        except (ValueError, KeyError, TypeError) as exc:
+            raise BenchError(502, f"{url} did not return an OpenAI model list (status {response.status_code}): "
+                                  f"{response.text[:300]}") from exc
+
+    async def discover(self, base_url: str, api_key: str) -> tuple[str, list[OfferedModel]]:
+        """The base URL that answers the OpenAI model list (as given, else with /v1 added), and its models."""
+        base = base_url.rstrip("/")
+        async with httpx.AsyncClient(timeout=20) as http:
+            try:
+                items = await self._model_list(http, base, api_key)
+            except BenchError as first:
+                if base.endswith("/v1"):
+                    raise
+                try:
+                    base, items = f"{base}/v1", await self._model_list(http, f"{base}/v1", api_key)
+                except BenchError:
+                    raise first from None
+        offered = []
+        for item in items:
+            context = item.get("max_model_len") or item.get("context_length") or item.get("context_window")
+            offered.append(OfferedModel(id=item["id"], owned_by=item.get("owned_by"),
+                                        context_tokens=context if isinstance(context, int) and context > 0 else None))
+        return base, sorted(offered, key=lambda m: m.id)
+
+    async def add_endpoint(self, name: str, base_url: str, api_key: str) -> EndpointAdded:
+        if any(e.name == name for e in await self.store.endpoints()):
+            raise BenchError(409, f"an endpoint named {name!r} exists already; pick another name")
+        base, offered, error = base_url.rstrip("/"), [], None
+        try:
+            base, offered = await self.discover(base, api_key)
+        except BenchError as exc:
+            error = str(exc)
+        endpoint = await self.store.add_endpoint(name, base, api_key)
+        return EndpointAdded(endpoint=endpoint, offered_models=offered, models_error=error)
+
+    async def endpoint_models(self, ref: str) -> list[OfferedModel]:
+        endpoint = await self.endpoint_ref(ref)
+        base, offered = await self.discover(endpoint.base_url, self.store.api_key(endpoint.endpoint_id))
+        if base != endpoint.base_url:
+            await self.store.set_base_url(endpoint.endpoint_id, base)
+        return offered
+
+    async def remove_endpoint(self, ref: str) -> str:
+        endpoint = await self.endpoint_ref(ref)
+        used = [m.name for m in await self.store.models() if m.endpoint_id == endpoint.endpoint_id]
+        if used:
+            raise BenchError(409, f"endpoint {endpoint.name!r} still has models: {', '.join(used)}; remove them first")
+        await self.store.remove_endpoint(endpoint.endpoint_id)
+        return f"removed endpoint {endpoint.name!r} and its key"
+
+    async def add_model(self, *, endpoint: str, served_model_name: str, name: str | None = None,
+                        temperature: float | None = None, top_p: float | None = None,
+                        reasoning_effort: str | None = None, context_tokens: int | None = None,
+                        card: str | None = None) -> Model:
+        ep = await self.endpoint_ref(endpoint)
+        name = name or served_model_name.split("/")[-1]
+        if any(m.name == name for m in await self.store.models()):
+            raise BenchError(409, f"a model named {name!r} exists already; pass another name")
+        if context_tokens is None:
+            try:
+                offered = await self.endpoint_models(ep.endpoint_id)
+            except BenchError:
+                offered = []
+            context_tokens = next((m.context_tokens for m in offered if m.id == served_model_name), None)
+            if context_tokens is None:
+                raise BenchError(400, f"{ep.name!r} does not report the context length of {served_model_name!r}: "
+                                      "pass context_tokens (the model's maximum context, e.g. from its card)")
+        return await self.store.add_model(name=name, endpoint_id=ep.endpoint_id, served_model_name=served_model_name,
+                                          temperature=temperature, top_p=top_p,
+                                          reasoning_effort=reasoning_effort or None, context_tokens=context_tokens,
+                                          card=card)
+
+    async def remove_model(self, ref: str) -> str:
+        model = await self.model_ref(ref)
+        if await self.store.runs(model.model_id):
+            raise BenchError(409, f"model {model.name!r} has runs; results stay tied to it, so it cannot be removed. "
+                                  "Add the corrected model under a new name instead.")
+        await self.store.remove_model(model.model_id)
+        return f"removed model {model.name!r}"
+
+    async def check_model(self, ref: str, prompt: str = "Reply with exactly one word: OK") -> ModelCheck:
+        model = await self.model_ref(ref)
+        endpoint = await self.store.endpoint(model.endpoint_id)
+        body: dict = {"model": model.served_model_name, "messages": [{"role": "user", "content": prompt}],
+                      "max_tokens": 2048}
+        for key, value in (("temperature", model.temperature), ("top_p", model.top_p),
+                           ("reasoning_effort", model.reasoning_effort)):
+            if value not in (None, ""):
+                body[key] = value
+        sent = {k: v for k, v in body.items() if k != "messages"}
+        started = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=180) as http:
+                response = await http.post(f"{endpoint.base_url}/chat/completions", json=body,
+                                           headers={"Authorization": f"Bearer {self.store.api_key(endpoint.endpoint_id)}"})
+        except httpx.HTTPError as exc:
+            return ModelCheck(ok=False, model=model.name, sent=sent, error=f"{type(exc).__name__}: {exc}")
+        latency = round(time.monotonic() - started, 2)
+        if response.status_code >= 400:
+            return ModelCheck(ok=False, model=model.name, sent=sent, latency_sec=latency,
+                              error=f"{response.status_code}: {response.text[:1500]}")
+        try:
+            data = response.json()
+            choice = data["choices"][0]
+            message = choice.get("message") or {}
+        except (ValueError, KeyError, IndexError, TypeError):
+            return ModelCheck(ok=False, model=model.name, sent=sent, latency_sec=latency,
+                              error=f"not a chat completion: {response.text[:500]}")
+        reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+        reply = message.get("content")
+        return ModelCheck(ok=bool(reply), model=model.name, sent=sent, latency_sec=latency, reply=_clip(reply, 500),
+                          reasoning_chars=len(reasoning), finish_reason=choice.get("finish_reason"),
+                          usage=data.get("usage"),
+                          error=None if reply else "the answer has no content (all tokens went to reasoning? "
+                                                   "finish_reason tells)")
+
+    # ------------------------------------------------ runs
+    @staticmethod
+    def _latest_attempts(rollouts: list[dict]) -> dict[str, list[dict]]:
+        groups: dict[str, list[dict]] = {}
+        for r in rollouts:
+            groups.setdefault(r["task"]["name"], []).append(r)
+        for attempts in groups.values():
+            attempts.sort(key=lambda a: str(a["created_at"]), reverse=True)
+        return groups
+
+    @staticmethod
+    def _row(r: dict, attempts: int) -> TaskRow:
+        reward = (r.get("rewards") or {}).get("reward")
+        start, end = _ts(r.get("started_at")), _ts(r.get("finished_at"))
+        return TaskRow(task=r["task"]["name"], rollout_id=str(r["id"]), state=r["state"], phase=r.get("phase"),
+                       reward=None if reward is None else float(reward), error_type=r.get("error_type"),
+                       attempts=attempts, started_at=str(r["started_at"]) if r.get("started_at") else None,
+                       finished_at=str(r["finished_at"]) if r.get("finished_at") else None,
+                       duration_sec=round((end - start).total_seconds(), 1) if start and end else None)
+
+    async def _store_figures(self, run: Run, job: dict, rows: list[TaskRow] | None) -> Run:
+        if rows is not None:
+            score = sum(r.reward or 0 for r in rows if r.state == "finished") / run.n_tasks if run.n_tasks else None
+        else:
+            reward = (job.get("rewards") or {}).get("reward") or {}
+            score = (reward["mean"] * reward["count"] / run.n_tasks) if reward.get("mean") is not None and run.n_tasks else None
+        figures = {"state": job["state"], "n_finished": job["rollouts"].get("n_finished", 0),
+                   "n_errors": sum(1 for r in rows if r.error_type) if rows is not None else job.get("n_errors", 0),
+                   "score": score, "finished_at": str(job["finished_at"]) if job.get("finished_at") else None}
+        if any(getattr(run, k) != v for k, v in figures.items()):
+            await self.store.update_run(run.run_id, **figures)
+        return run.model_copy(update=figures)
+
+    async def refresh(self, run: Run) -> Run:
+        """The run with Harbor's current figures; unchanged when Harbor cannot be read."""
+        if run.state not in ACTIVE:
+            return run
+        try:
+            job = await self.harbor.job(run.harbor_job_id)
+        except HarborError:
+            return run
+        return await self._store_figures(run, job, None)
+
+    async def _read(self, run: Run) -> tuple[Run, dict, list[TaskRow]]:
+        try:
+            job = await self.harbor.job(run.harbor_job_id)
+            rollouts = await self.harbor.rollouts(run.harbor_job_id)
+        except HarborError as exc:
+            raise _harbor_failed(exc) from exc
+        rows = [self._row(attempts[0], len(attempts)) for _, attempts in sorted(self._latest_attempts(rollouts).items())]
+        return await self._store_figures(run, job, rows), job, rows
+
+    async def start_run(self, *, model: str, benchmark: str, concurrency: int = 4, tasks: list[str] | None = None,
+                        limit: int | None = None, agent: AgentKind | None = None) -> RunStatus:
+        m = await self.model_ref(model)
+        b = self.benchmark_ref(benchmark)
+        if not 1 <= concurrency <= 256:
+            raise BenchError(400, "concurrency must be 1 to 256")
+        try:
+            names = task_names(b, self.settings)
+        except TaskSetMissing as exc:
+            raise BenchError(409, f"{exc}. {self._prepare_hint(b)}") from exc
+        if agent is None and (problem := self._network_problem(b, agent_networks(b, self.settings, names))):
+            raise BenchError(409, problem)
+        if tasks:
+            unknown = sorted(set(tasks) - set(names))
+            if unknown:
+                raise BenchError(400, f"not tasks of {b.title}: {', '.join(unknown[:5])}; list_tasks of an earlier run "
+                                      f"or the task set directory shows the ids")
+            names = [t for t in names if t in set(tasks)]
+        if limit:
+            names = names[:limit]
+        endpoint = await self.store.endpoint(m.endpoint_id)
+        settings = ModelSettings(base_url=endpoint.base_url, model_id=m.served_model_name, temperature=m.temperature,
+                                 top_p=m.top_p, reasoning_effort=m.reasoning_effort, context_tokens=m.context_tokens)
+        run_id, kind = new_id("run"), agent or b.agent
+        config = job_config(b, names, settings=self.settings, model=settings,
+                            api_key=self.store.api_key(endpoint.endpoint_id), concurrency=concurrency,
+                            job_name=f"{b.key}-{m.name}-{run_id}".replace("/", "_"), agent=kind)
+        try:
+            job_id = await self.harbor.submit(config, idempotency_key=run_id)
+        except HarborError as exc:
+            raise _harbor_failed(exc) from exc
+        run = Run(run_id=run_id, model_id=m.model_id, benchmark_key=b.key, agent=kind, harbor_job_id=job_id,
+                  n_tasks=len(names), state="queued", n_finished=0, n_errors=0, score=None, created_at=now(),
+                  finished_at=None)
+        await self.store.add_run(run)
+        return await self.status(run_id)
+
+    async def runs(self, model: str | None = None, active_only: bool = False) -> list[Run]:
+        model_id = (await self.model_ref(model)).model_id if model else None
+        runs = [await self.refresh(r) for r in await self.store.runs(model_id)]
+        return [r for r in runs if r.state in ACTIVE] if active_only else runs
+
+    async def detail(self, ref: str) -> RunDetail:
+        run = await self.run_ref(ref)
+        benchmark, model = BY_KEY[run.benchmark_key], await self.store.model(run.model_id)
+        try:
+            run, job, rows = await self._read(run)
+        except BenchError as exc:
+            return RunDetail(run=run, benchmark=benchmark, model=model, concurrency=None, harbor_error=str(exc))
+        errors: dict[str, int] = {}
+        for r in rows:
+            if r.error_type:
+                errors[r.error_type] = errors.get(r.error_type, 0) + 1
+        return RunDetail(run=run, benchmark=benchmark, model=model, concurrency=job.get("concurrency"),
+                         counts=job["rollouts"], tasks=rows, error_types=errors)
+
+    async def status(self, ref: str, wait_seconds: float = 0) -> RunStatus:
+        run = await self.run_ref(ref)
+        first = await self._status(run)
+        if wait_seconds <= 0 or first.state not in ACTIVE:
+            return first
+        deadline = time.monotonic() + min(wait_seconds, MAX_WAIT_SEC)
+        key = (first.state, first.finished, first.running, first.errors, first.concurrency)
+        current = first
+        while time.monotonic() < deadline:
+            await asyncio.sleep(min(3.0, max(0.1, deadline - time.monotonic())))
+            current = await self._status(await self.run_ref(run.run_id))
+            if (current.state, current.finished, current.running, current.errors, current.concurrency) != key:
+                return current.model_copy(update={"changed": True})
+        return current.model_copy(update={"changed": False})
+
+    async def _status(self, run: Run) -> RunStatus:
+        model = await self.store.model(run.model_id)
+        b = BY_KEY[run.benchmark_key]
+        base = dict(run_id=run.run_id, model=model.name, benchmark=b.key, agent=run.agent, n_tasks=run.n_tasks)
+        try:
+            run, job, rows = await self._read(run)
+        except BenchError as exc:
+            return RunStatus(**base, state=run.state, concurrency=None, queued=0, running=0, finished=run.n_finished,
+                             errors=run.n_errors, solved=0, score=run.score, score_of_finished=None,
+                             harbor_error=str(exc), hint="harbor serve cannot be read; the figures are the last seen")
+        finished = [r for r in rows if r.state == "finished"]
+        errors: dict[str, int] = {}
+        for r in finished:
+            if r.error_type:
+                errors[r.error_type] = errors.get(r.error_type, 0) + 1
+        durations = [r.duration_sec for r in finished if r.duration_sec]
+        concurrency = job.get("concurrency") or 1
+        remaining = run.n_tasks - len(finished)
+        eta = (remaining * (sum(durations) / len(durations)) / concurrency) if durations and run.state in ACTIVE else None
+        running = [RunningTask(task=r.task, phase=r.phase, running_sec=_age(r.started_at))
+                   for r in rows if r.state in ("running", "cancelling")]
+        recent = sorted(finished, key=lambda r: r.finished_at or "", reverse=True)[:5]
+        status = RunStatus(
+            **base, state=run.state, concurrency=job.get("concurrency"),
+            queued=job["rollouts"].get("n_queued", 0) + job["rollouts"].get("n_paused", 0),
+            running=len(running), finished=len(finished), errors=sum(errors.values()),
+            solved=sum(1 for r in finished if (r.reward or 0) >= 1), score=run.score,
+            score_of_finished=round(sum(r.reward or 0 for r in finished) / len(finished), 4) if finished else None,
+            error_types=errors, running_tasks=running[:20], recent=recent, elapsed_sec=_age(job.get("started_at")),
+            eta_sec=round(eta) if eta else None)
+        status.hint = self._hint(status)
+        return status
+
+    @staticmethod
+    def _hint(s: RunStatus) -> str | None:
+        if s.finished and s.errors / s.finished > 0.3:
+            worst = max(s.error_types, key=s.error_types.get)
+            return (f"{s.errors} of {s.finished} finished tasks ended in an error (mostly {worst}): look at one with "
+                    f"task_detail before spending more; retry_errors starts them again once the cause is fixed")
+        if s.state == "finished" and s.errors:
+            return f"finished with {s.errors} errors: retry_errors runs them again"
+        if s.state in ("queued", "running") and s.running == 0 and s.queued:
+            return "nothing runs: harbor serve's global limit (HARBOR_MAX_CONCURRENT) may be taken by other runs"
+        return None
+
+    async def tasks(self, ref: str, state: str | None = None, errors_only: bool = False,
+                    limit: int = 50, offset: int = 0) -> list[TaskRow]:
+        _, _, rows = await self._read(await self.run_ref(ref))
+        if state:
+            rows = [r for r in rows if r.state == state]
+        if errors_only:
+            rows = [r for r in rows if r.error_type]
+        return rows[offset:offset + limit]
+
+    async def _action(self, ref: str, action) -> RunStatus:
+        run = await self.run_ref(ref)
+        try:
+            await action(run.harbor_job_id)
+        except HarborError as exc:
+            raise _harbor_failed(exc) from exc
+        return await self.status(run.run_id)
+
+    async def set_concurrency(self, ref: str, concurrency: int) -> RunStatus:
+        if not 1 <= concurrency <= 256:
+            raise BenchError(400, "concurrency must be 1 to 256")
+        return await self._action(ref, lambda job: self.harbor.set_concurrency(job, concurrency))
+
+    async def pause(self, ref: str) -> RunStatus:
+        return await self._action(ref, self.harbor.pause)
+
+    async def resume(self, ref: str) -> RunStatus:
+        return await self._action(ref, self.harbor.resume)
+
+    async def cancel(self, ref: str, force: bool = False) -> RunStatus:
+        return await self._action(ref, lambda job: self.harbor.cancel(job, force))
+
+    async def retry_errors(self, ref: str) -> list[str]:
+        retried = []
+        for row in await self.tasks(ref, errors_only=True, limit=100000):
+            if row.state == "finished":
+                try:
+                    await self.harbor.retry(row.rollout_id)
+                except HarborError as exc:
+                    raise _harbor_failed(exc) from exc
+                retried.append(row.task)
+        return retried
+
+    # ------------------------------------------------ one task, from its files
+    async def _attempts(self, ref: str, task: str) -> tuple[Run, list[dict]]:
+        run = await self.run_ref(ref)
+        try:
+            rollouts = await self.harbor.rollouts(run.harbor_job_id)
+        except HarborError as exc:
+            raise _harbor_failed(exc) from exc
+        attempts = self._latest_attempts(rollouts).get(task)
+        if not attempts:
+            raise BenchError(404, f"no task {task!r} in run {run.run_id}; list_tasks shows its tasks")
+        return run, attempts
+
+    def _task_dir(self, rollout: dict) -> Path | None:
+        d = self.harbor_files / "rollouts" / str(rollout["id"]) / rollout["name"]
+        return d if d.is_dir() else None
+
+    @staticmethod
+    def _trajectory(d: Path | None) -> dict | None:
+        if d is None or not (d / "agent" / "trajectory.json").is_file():
+            return None
+        try:
+            return json.loads((d / "agent" / "trajectory.json").read_text(errors="replace"))
+        except ValueError:
+            return None  # being written
+
+    @staticmethod
+    def _tail(path: Path, limit: int) -> str | None:
+        if not path.is_file():
+            return None
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            f.seek(max(0, size - limit))
+            text = f.read().decode(errors="replace")
+        return ("…" + text) if size > limit else text
+
+    async def task_detail(self, ref: str, task: str) -> TaskDetail:
+        run, attempts = await self._attempts(ref, task)
+        latest = attempts[0]
+        d = self._task_dir(latest)
+        traj = self._trajectory(d)
+        steps = (traj or {}).get("steps") or []
+        files = sorted((FileInfo(path=str(p.relative_to(d)), bytes=p.stat().st_size)
+                        for p in d.rglob("*") if p.is_file()), key=lambda f: f.path) if d else []
+        return TaskDetail(
+            run_id=run.run_id, task=task, latest=self._row(latest, len(attempts)),
+            earlier_attempts=[self._row(a, len(attempts)) for a in attempts[1:]],
+            exception=self._tail(d / "exception.txt", 3000) if d else None,
+            reward_file=(self._tail(d / "verifier" / "reward.txt", 200) or "").strip() or None if d else None,
+            verifier_output=self._tail(d / "verifier" / "test-stdout.txt", 2500) if d else None,
+            agent_steps=len(steps) if traj else None, tokens=(traj or {}).get("final_metrics"),
+            last_step=_clip(steps[-1].get("message"), 800) if steps else None,
+            files=files, task_dir=str(d) if d else None)
+
+    async def task_steps(self, ref: str, task: str, last: int = 5, start: int | None = None) -> TaskSteps:
+        run, attempts = await self._attempts(ref, task)
+        traj = self._trajectory(self._task_dir(attempts[0]))
+        if traj is None:
+            raise BenchError(404, f"{task}: no agent/trajectory.json yet (the agent has not started, or it writes none)")
+        steps = traj.get("steps") or []
+        chosen = steps[start:start + last] if start is not None else steps[-last:]
+        out = []
+        for s in chosen:
+            calls = s.get("tool_calls") or []
+            commands = []
+            for c in calls if isinstance(calls, list) else []:
+                args = c.get("arguments") or {}
+                commands.append(args.get("keystrokes") if isinstance(args, dict) and "keystrokes" in args
+                                else f"{c.get('function_name')}({json.dumps(args)[:300]})")
+            obs = s.get("observation")
+            if isinstance(obs, dict):
+                obs = "\n".join(str(r.get("content", "")) for r in obs.get("results") or []) or json.dumps(obs)
+            out.append(Step(step=str(s.get("step_id")), source=s.get("source"), message=_clip(s.get("message"), 1500),
+                            reasoning=_clip(s.get("reasoning_content"), 800), commands=[_clip(c, 500) for c in commands],
+                            observation=_clip(str(obs).rstrip() if obs else None, 1500, from_end=True),
+                            tokens=s.get("metrics")))
+        return TaskSteps(run_id=run.run_id, task=task, total_steps=len(steps), steps=out)
+
+    async def read_task_file(self, ref: str, task: str, path: str, max_bytes: int = 20000,
+                             from_end: bool = True) -> FileContent:
+        run, attempts = await self._attempts(ref, task)
+        d = self._task_dir(attempts[0])
+        if d is None:
+            raise BenchError(404, f"{task}: its directory does not exist yet")
+        target = (d / path).resolve()
+        if not target.is_relative_to(d.resolve()) or not target.is_file():
+            raise BenchError(404, f"no file {path!r} in the task directory; task_detail lists its files")
+        size = target.stat().st_size
+        max_bytes = max(1, min(max_bytes, 200_000))
+        with target.open("rb") as f:
+            if from_end:
+                f.seek(max(0, size - max_bytes))
+            content = f.read(max_bytes).decode(errors="replace")
+        return FileContent(path=path, bytes=size, content=content, truncated=size > max_bytes)
+
+    async def peek_task(self, ref: str, task: str, max_bytes: int = 4000) -> TaskPeek:
+        from bench_app.stream import PANE, _containers, _exec, compose_project
+        run, attempts = await self._attempts(ref, task)
+        latest = attempts[0]
+        traj = self._trajectory(self._task_dir(latest))
+        steps = (traj or {}).get("steps") or []
+        peek = TaskPeek(run_id=run.run_id, task=task, state=latest["state"], phase=latest.get("phase"),
+                        last_step=_clip(steps[-1].get("message"), 800) if steps else None,
+                        agent_steps=len(steps) if traj else None)
+        if latest["state"] not in ("running", "cancelling"):
+            peek.note = "the task is not running; task_detail and task_steps show what it did"
+            return peek
+        try:
+            container = (await _containers()).get(compose_project(latest["name"]))
+        except RuntimeError as exc:
+            peek.note = str(exc)
+            return peek
+        if container is None:
+            peek.note = "its container is not up yet (environment setup)"
+            return peek
+        max_bytes = max(200, min(max_bytes, 50_000))
+        peek.terminal = await _exec(container, f"tail -c {max_bytes} {PANE} 2>/dev/null")
+        if not peek.terminal:
+            peek.note = "no terminal file: only terminus-2 writes one; task_steps shows the agent's steps"
+        return peek
+
+    # ------------------------------------------------ the index
+    async def index(self) -> list[IndexRow]:
+        rows = []
+        for model in await self.store.models():
+            runs = await self.store.runs(model.model_id)
+            cells = []
+            for b in BENCHMARKS:
+                mine = [r for r in runs if r.benchmark_key == b.key and r.agent == b.agent]
+                latest = await self.refresh(mine[0]) if mine else None
+                checks = sum(1 for r in runs if r.benchmark_key == b.key and r.agent != b.agent)
+                cells.append(IndexCell(benchmark_key=b.key, run=latest, n_runs=len(mine), n_checks=checks))
+            rows.append(IndexRow(model=model, cells=cells,
+                                 complete=sum(1 for c in cells if c.run and c.run.state == "finished")))
+        return rows
+
+    async def overview(self) -> Overview:
+        try:
+            await self.harbor.ping()
+            harbor = "ok"
+        except HarborError as exc:
+            harbor = str(exc)
+        index = []
+        for row in await self.index():
+            cells = {}
+            for c in row.cells:
+                r = c.run
+                if r is None:
+                    cells[c.benchmark_key] = "-"
+                elif r.state in ACTIVE:
+                    cells[c.benchmark_key] = f"{r.state} {r.n_finished}/{r.n_tasks} ({r.run_id})"
+                else:
+                    score = f"{100 * r.score:.1f}%" if r.score is not None else "no score"
+                    cells[c.benchmark_key] = f"{score} {r.state} ({r.run_id})"
+            index.append({"model": row.model.name, **cells})
+        active = [(await self.status(r.run_id)).model_copy(update={"recent": []})
+                  for r in await self.store.runs() if r.state in ACTIVE]
+        briefs = [BenchmarkBrief(key=b.key, title=b.title, agent=b.agent, tasks=b.n_tasks,
+                                 prepare_with=None if b.prepared else self._prepare_hint(BY_KEY[b.key]).split(" with ")[1].split(" ")[0])
+                  for b in self.benchmarks()]
+        return Overview(harbor=harbor, benchmarks=briefs, endpoints=await self.store.endpoints(),
+                        models=await self.store.models(), index=index, active_runs=active)

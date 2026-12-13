@@ -57,6 +57,7 @@ services:
       ACB_WORK_DIR: ${ACB_WORK_DIR}
       BENCH_REPO_DIR: /repo
       BENCH_DATA_DIR: /data
+      BENCH_HARBOR_DATA_DIR: ${ACB_WORK_DIR}/harbor-serve
       BENCH_VIEWER_URL: ${BENCH_VIEWER_URL:-}
     volumes:
       - *work

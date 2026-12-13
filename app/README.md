@@ -4,6 +4,21 @@ Runs the seven benchmarks of the accuracy index (coding: Terminal-Bench, SWE-ben
 Polyglot; office: SpreadsheetBench, OfficeBench, LegalBench-RAG, OfficeQA Pro) against any
 OpenAI-compatible API, and shows which model ran which benchmark with what result.
 
+Its primary user is an agent (see `AGENTS.md`): everything it does is an MCP tool at
+`http://127.0.0.1:8400/mcp/` (registered for this repository in `.mcp.json`). The dashboard is a second
+client of the same service.
+
+| Tool | What |
+|---|---|
+| `overview` | everything at once: harbor state, benchmarks (prepared or not), endpoints, models, the index, active runs |
+| `add_endpoint`, `list_endpoint_models`, `add_model`, `check_model` | an API and its models; `check_model` sends one real request with the model's settings |
+| `start_run` | one benchmark for one model (`limit` for a quick test) |
+| `run_status` | progress, score, errors by type, ETA, a hint; `wait_seconds` returns as soon as something changes |
+| `set_concurrency`, `pause_run`, `resume_run`, `cancel_run`, `retry_errors` | control a run while it goes |
+| `list_tasks`, `task_detail`, `task_steps`, `read_task_file`, `peek_task` | a task's exception, verifier output, agent steps, files and live terminal, without a shell |
+
+For a human:
+
 - **Index**: every model against every benchmark, with the latest run's score: the share of all tasks
   solved (a task without a result counts as not solved).
 - **Runs**: one benchmark for one model is one Harbor job. You can change the number of tasks at once
@@ -11,8 +26,6 @@ OpenAI-compatible API, and shows which model ran which benchmark with what resul
   You can also pause, resume and cancel a run, and retry the tasks that ended in an error.
 - **Live view**: the terminals of the running tasks, in a grid (the agent terminus-2 only; other agents
   show their phase).
-- **API and MCP**: everything the dashboard does is an HTTP route under `/api` (OpenAPI at `/docs`), and
-  every route is an MCP tool at `/mcp`.
 
 ## How it works
 
@@ -57,15 +70,20 @@ docker daemon resolves the bind mounts of the task containers Harbor starts.
 
 ## Use
 
-1. **Endpoints and models**: add the API (base URL ending in `/v1` and key), then the model with
-   the sampling values its publisher recommends (temperature, top_p, reasoning_effort) and its context
-   length.
-2. **Index**: start a benchmark in the model's row, choose the number of tasks at once.
+An agent: connect to the MCP server and call `overview`; the server's instructions give the workflow
+(`add_endpoint`, `add_model`, `check_model`, `start_run`, then `run_status` with `wait_seconds`).
+
+A human, in the dashboard:
+
+1. **Endpoints and models**: add the API (base URL and key; `/v1` is added if only that answers), then
+   pick a model it offers and give the sampling values its publisher recommends (temperature, top_p,
+   reasoning_effort) and its context length.
+2. **Index**: click Start in the model's row under the benchmark, choose the number of tasks at once.
 3. **Run**: watch the tasks, change the number at once, open the live view.
 
-A check of a task set without a model: `POST /api/runs` with `"agent": "oracle"` (the reference
-solutions) and optionally `"tasks": [...]`. Check runs show under Runs, not as index results.
-OfficeBench has no reference solutions, so an oracle run fails there.
+A check of a task set without a model: `start_run` with `agent="oracle"` (the reference solutions) and
+`limit` or `tasks`. Check runs show under Runs, not as index results. OfficeBench has no reference
+solutions, so an oracle run fails there.
 
 ## Known limits
 

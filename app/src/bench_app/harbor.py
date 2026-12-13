@@ -34,7 +34,14 @@ class Harbor:
             except ValueError:
                 detail = response.text
             raise HarborError(response.status_code, str(detail)[:2000])
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise HarborError(response.status_code, f"not JSON: {response.text[:300]!r}") from exc
+
+    async def ping(self) -> None:
+        """Raises HarborError when harbor serve cannot be reached or refuses the key."""
+        await self._call("GET", "/jobs", params={"page_size": 1})
 
     async def submit(self, config: dict, idempotency_key: str) -> str:
         body = await self._call("POST", "/jobs/submit", json={"config": config},

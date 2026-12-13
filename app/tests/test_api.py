@@ -1,4 +1,5 @@
-"""API tests with harbor serve mocked (respx): index, run start, controls, failures, MCP tools."""
+"""The app with harbor serve and the model endpoint mocked (respx): MCP tools (the primary interface) and the
+dashboard's REST API."""
 import asyncio
 import json
 from pathlib import Path
@@ -13,30 +14,47 @@ from bench_app.main import create_app
 
 HARBOR = "http://harbor.test:8390"
 JOB = "11111111-1111-1111-1111-111111111111"
+TASKS = ["1-1_0", "1-2_0", "1-3_0"]
 
 
-def make_tasks(work: Path, task_dir: str, names: list[str]) -> None:
+def make_tasks(work: Path, task_dir: str, names: list[str], toml: str = "[environment]\nallow_internet = false\n") -> None:
     for name in names:
         (work / task_dir / name).mkdir(parents=True)
-        (work / task_dir / name / "task.toml").write_text("")
+        (work / task_dir / name / "task.toml").write_text(toml)
 
 
-def job(state="running", n_finished=0, concurrency=2, reward=None, n_errors=0):
-    return {"id": JOB, "name": "j", "state": state, "concurrency": concurrency, "n_errors": n_errors,
-            "rollouts": {"n_total": 3, "n_running": 1, "n_queued": 2 - n_finished, "n_finished": n_finished},
-            "rewards": {"reward": reward} if reward else {}, "finished_at": None}
+def job(state="running", concurrency=2, queued=0, finished=0):
+    return {"id": JOB, "name": "j", "state": state, "concurrency": concurrency, "n_errors": 0,
+            "rollouts": {"n_total": 3, "n_queued": queued, "n_running": 1, "n_finished": finished},
+            "rewards": {}, "started_at": "2026-12-13T10:00:00Z", "finished_at": None}
 
 
-def rollout(rid, task, state="finished", reward=1.0, error=None, created="2026-12-13T10:00:00Z"):
-    return {"id": rid, "job_id": JOB, "name": f"{task}__abc", "state": state, "phase": None, "task": {"name": task},
+def rollout(rid, task, state="finished", reward=1.0, error=None, created="2026-12-13T10:00:00Z", phase=None):
+    return {"id": rid, "job_id": JOB, "name": f"{task}__AbC", "state": state, "phase": phase, "task": {"name": task},
             "rewards": None if reward is None else {"reward": reward}, "error_type": error, "created_at": created,
-            "started_at": created, "finished_at": None}
+            "started_at": created, "finished_at": "2026-12-13T10:01:40Z" if state == "finished" else None}
+
+
+ROLLOUTS = [rollout("r1", "1-1_0", reward=1.0),
+            rollout("r2", "1-2_0", reward=None, error="AgentTimeoutError"),
+            rollout("r3", "1-3_0", state="running", reward=None, phase="agent_run")]
+
+
+def mock_harbor(job_body=None, rollouts=None):
+    respx.post(f"{HARBOR}/jobs/submit").mock(return_value=httpx.Response(200, json={"job_id": JOB}))
+    respx.get(f"{HARBOR}/jobs").mock(return_value=httpx.Response(200, json={"items": [], "total": 0}))
+    respx.get(f"{HARBOR}/jobs/{JOB}").mock(return_value=httpx.Response(200, json={"job": job_body or job(finished=2)}))
+    respx.get(f"{HARBOR}/rollouts").mock(return_value=httpx.Response(200, json={
+        "items": ROLLOUTS if rollouts is None else rollouts, "total": 3, "next_page_token": ""}))
+    respx.get("http://gw/models").mock(return_value=httpx.Response(404, text="not found"))
+    respx.get("http://gw/v1/models").mock(return_value=httpx.Response(200, json={"data": [
+        {"id": "org/model-a", "max_model_len": 131072}, {"id": "org/model-b"}]}))
 
 
 @pytest.fixture
 def work(tmp_path):
     w = tmp_path / "work"
-    make_tasks(w, "office/officebench100", ["1-1_0", "1-2_0", "1-3_0"])
+    make_tasks(w, "office/officebench100", TASKS)
     return w
 
 
@@ -60,162 +78,258 @@ async def client(tmp_path, work):
     await task
 
 
-async def add_model(client) -> str:
-    respx.get("http://gw/v1/models").mock(return_value=httpx.Response(200, json={"data": [{"id": "org/model-a"}]}))
-    ep =(await client.post("/api/endpoints", json={"name": "gw", "base_url": "http://gw/v1/", "api_key": "sk-secret"})).json()
-    assert "api_key" not in ep and ep["base_url"] == "http://gw/v1"
-    m = await client.post("/api/models", json={"name": "model a", "endpoint_id": ep["endpoint_id"], "served_model_name": "org/model-a",
-                                               "temperature": 0.6, "top_p": 0.95, "reasoning_effort": "high", "context_tokens": 131072})
-    assert m.status_code == 201, m.text
-    return m.json()["model_id"]
+async def call(client, tool: str, **arguments):
+    """One MCP tool call over the streamable HTTP endpoint; returns (is_error, structured result or text)."""
+    r = await client.post("/mcp/", headers={"Accept": "application/json, text/event-stream"},
+                          json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                "params": {"name": tool, "arguments": arguments}})
+    assert r.status_code == 200, r.text
+    result = r.json()["result"]
+    if result.get("isError"):
+        return True, result["content"][0]["text"]
+    structured = result.get("structuredContent")
+    if structured is not None and set(structured) == {"result"}:
+        structured = structured["result"]
+    return False, structured if structured is not None else result["content"][0]["text"]
 
 
+async def setup_model(client, **model_args) -> None:
+    err, added = await call(client, "add_endpoint", name="gw", base_url="http://gw", api_key="sk-secret")
+    assert not err and added["endpoint"]["base_url"] == "http://gw/v1", added  # /v1 found by itself
+    assert [m["id"] for m in added["offered_models"]] == ["org/model-a", "org/model-b"]
+    err, model = await call(client, "add_model", endpoint="gw", served_model_name="org/model-a",
+                            temperature=0.6, top_p=0.95, reasoning_effort="high", **model_args)
+    assert not err, model
+
+
+# ---------------------------------------------------------------- MCP: the primary interface
+
+async def test_tools_are_typed_and_documented(client):
+    r = await client.post("/mcp/", headers={"Accept": "application/json, text/event-stream"},
+                          json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                              "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
+    assert "run_status(run, wait_seconds=120)" in r.json()["result"]["instructions"]
+    r = await client.post("/mcp/", headers={"Accept": "application/json, text/event-stream"},
+                          json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    tools = {t["name"]: t for t in r.json()["result"]["tools"]}
+    assert {"overview", "add_endpoint", "add_model", "check_model", "start_run", "run_status", "set_concurrency",
+            "list_tasks", "task_detail", "task_steps", "read_task_file", "peek_task", "retry_errors"} <= set(tools)
+    props = tools["start_run"]["inputSchema"]["properties"]
+    assert props["concurrency"]["description"] and props["concurrency"]["default"] == 4
+    assert "outputSchema" in tools["run_status"]
+
+
+@respx.mock
 async def test_key_stays_in_a_file(client, tmp_path):
-    await add_model(client)
+    mock_harbor()
+    await setup_model(client)
     keys = list((tmp_path / "data" / "keys").iterdir())
     assert len(keys) == 1 and keys[0].read_text() == "sk-secret" and oct(keys[0].stat().st_mode & 0o777) == "0o600"
-    listing = (await client.get("/api/endpoints")).text
-    assert "sk-secret" not in listing
+    _, endpoints = await call(client, "list_endpoints")
+    _, overview = await call(client, "overview")
+    assert "sk-secret" not in json.dumps(endpoints) + json.dumps(overview)
 
 
 @respx.mock
-async def test_start_run_submits_the_job_config(client, work):
-    model_id = await add_model(client)
-    submit = respx.post(f"{HARBOR}/jobs/submit").mock(return_value=httpx.Response(200, json={"job_id": JOB}))
-    r = await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "ob", "concurrency": 3})
-    assert r.status_code == 201, r.text
-    run = r.json()
-    assert run["n_tasks"] == 3 and run["harbor_job_id"] == JOB and run["agent"] == "terminus-2"
-    sent = json.loads(submit.calls[0].request.content)["config"]
-    assert submit.calls[0].request.headers["Idempotency-Key"] == run["run_id"]
-    assert sent["n_concurrent_trials"] == 3
-    assert sent["datasets"] == [{"path": str(work / "office/officebench100"), "task_names": ["1-1_0", "1-2_0", "1-3_0"]}]
-    agent = sent["agents"][0]
-    assert agent["model_name"] == "openai/org/model-a"
+async def test_context_length_from_the_endpoint_or_asked_for(client):
+    mock_harbor()
+    await setup_model(client)
+    _, models = await call(client, "list_models")
+    assert models[0]["context_tokens"] == 131072 and models[0]["name"] == "model-a"
+    err, text = await call(client, "add_model", endpoint="gw", served_model_name="org/model-b")
+    assert err and "pass context_tokens" in text
+
+
+@respx.mock
+async def test_start_run_by_names_sends_the_job_config(client, work):
+    mock_harbor()
+    await setup_model(client)
+    err, status = await call(client, "start_run", model="model-a", benchmark="ob", concurrency=3, limit=2)
+    assert not err, status
+    assert status["n_tasks"] == 2 and status["model"] == "model-a" and status["agent"] == "terminus-2"
+    submit = next(c for c in respx.calls if c.request.url.path == "/jobs/submit")
+    config = json.loads(submit.request.content)["config"]
+    assert submit.request.headers["Idempotency-Key"] == status["run_id"]
+    assert config["n_concurrent_trials"] == 3
+    assert config["datasets"] == [{"path": str(work / "office/officebench100"), "task_names": ["1-1_0", "1-2_0"]}]
+    agent = config["agents"][0]
+    assert agent["model_name"] == "openai/org/model-a" and agent["kwargs"]["api_base"] == "http://gw/v1"
     assert agent["kwargs"]["llm_kwargs"] == {"api_key": "sk-secret"}
-    assert agent["kwargs"]["api_base"] == "http://gw/v1"
     assert agent["kwargs"]["temperature"] == 0.6 and agent["kwargs"]["llm_call_kwargs"] == {"top_p": 0.95}
     assert agent["kwargs"]["reasoning_effort"] == "high"
-    assert agent["kwargs"]["model_info"]["max_input_tokens"] == 131072
-
-
-async def test_start_run_refuses_unprepared_task_set(client):
-    model_id = await add_model(client)
-    r = await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "oqa"})
-    assert r.status_code == 409 and "not prepared" in r.json()["detail"] and "prepare.sh" in r.json()["detail"]
-
-
-async def test_start_run_unknown_model_and_benchmark(client):
-    model_id = await add_model(client)
-    assert (await client.post("/api/runs", json={"model_id": "m-nope", "benchmark_key": "ob"})).status_code == 404
-    assert (await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "xx"})).status_code == 404
 
 
 @respx.mock
-async def test_harbor_refusal_reaches_the_caller(client):
-    model_id = await add_model(client)
-    respx.post(f"{HARBOR}/jobs/submit").mock(return_value=httpx.Response(400, json={"detail": "agent not allowed"}))
-    r = await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "ob"})
-    assert r.status_code == 400 and "agent not allowed" in r.json()["detail"]
+async def test_errors_name_the_next_step(client):
+    mock_harbor()
+    await setup_model(client)
+    err, text = await call(client, "start_run", model="nope", benchmark="ob")
+    assert err and "models: model-a" in text
+    err, text = await call(client, "start_run", model="model-a", benchmark="xx")
+    assert err and "keys: tb, swep" in text
+    err, text = await call(client, "start_run", model="model-a", benchmark="oqa")
+    assert err and "prepare.sh" in text
     respx.post(f"{HARBOR}/jobs/submit").mock(side_effect=httpx.ConnectError("refused"))
-    r = await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "ob"})
-    assert r.status_code == 502 and "unreachable" in r.json()["detail"]
+    err, text = await call(client, "start_run", model="model-a", benchmark="ob")
+    assert err and "unreachable" in text
+    err, text = await call(client, "run_status", run="latest")
+    assert err and "no runs yet" in text
 
 
 @respx.mock
-async def test_run_detail_index_and_controls(client):
-    model_id = await add_model(client)
-    respx.post(f"{HARBOR}/jobs/submit").mock(return_value=httpx.Response(200, json={"job_id": JOB}))
-    run_id = (await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "ob"})).json()["run_id"]
-    respx.get(f"{HARBOR}/jobs/{JOB}").mock(return_value=httpx.Response(200, json={"job": job(n_finished=2, n_errors=1)}))
-    respx.get(f"{HARBOR}/rollouts").mock(return_value=httpx.Response(200, json={"items": [
-        rollout("r1", "1-1_0", reward=1.0),
-        rollout("r2", "1-2_0", reward=None, error="AgentTimeoutError"),
-        rollout("r2b", "1-2_0", state="running", reward=None, created="2026-12-13T11:00:00Z"),
-        rollout("r3", "1-3_0", state="queued", reward=None),
-    ], "total": 4, "next_page_token": ""}))
-    d = (await client.get(f"/api/runs/{run_id}")).json()
-    assert d["concurrency"] == 2
-    assert [(t["task"], t["state"], t["attempts"]) for t in d["tasks"]] == [
-        ("1-1_0", "finished", 1), ("1-2_0", "running", 2), ("1-3_0", "queued", 1)]
-    assert d["run"]["score"] == pytest.approx(1 / 3)  # unsolved and unfinished tasks count 0
-    assert d["error_types"] == {}  # the error attempt was replaced by its retry
+async def test_office_task_set_with_agent_internet_is_refused(client, work):
+    mock_harbor()
+    await setup_model(client)
+    make_tasks(work, "office/spreadsheetbench-verified150", ["1", "2"], "[agent]\ntimeout_sec = 600.0\n")
+    make_tasks(work, "office/legalbench-rag100", ["a"], '[agent]\nnetwork_mode = "no-network"\n')
+    _, info = await call(client, "list_benchmarks")
+    ssb, lbr = (next(b for b in info if b["key"] == k) for k in ("ssb", "lbr"))
+    assert ssb["prepared"] is False and ssb["agent_network"] == {"public": 2} and "prepare.sh" in ssb["problem"]
+    assert lbr["prepared"] is True and lbr["agent_network"] == {"no-network": 1}
+    err, text = await call(client, "start_run", model="model-a", benchmark="ssb")
+    assert err and "answers are public" in text
+    err, _ = await call(client, "start_run", model="model-a", benchmark="ssb", agent="oracle")
+    assert not err  # a check without a model may run
 
-    index = (await client.get("/api/index")).json()
-    ob = next(c for c in index[0]["cells"] if c["benchmark_key"] == "ob")
-    assert ob["run"]["run_id"] == run_id and index[0]["complete"] == 0
-    assert all(c["run"] is None for c in index[0]["cells"] if c["benchmark_key"] != "ob")
 
+@respx.mock
+async def test_run_status_counts_score_and_hint(client):
+    mock_harbor()
+    await setup_model(client)
+    await call(client, "start_run", model="model-a", benchmark="ob")
+    err, s = await call(client, "run_status", run="latest")
+    assert not err, s
+    assert (s["finished"], s["running"], s["errors"], s["solved"]) == (2, 1, 1, 1)
+    assert s["score"] == pytest.approx(1 / 3) and s["score_of_finished"] == 0.5
+    assert s["error_types"] == {"AgentTimeoutError": 1}
+    assert s["running_tasks"][0]["task"] == "1-3_0" and s["running_tasks"][0]["phase"] == "agent_run"
+    assert s["eta_sec"] == 50  # 1 remaining x 100 s mean / concurrency 2
+    assert "task_detail" in s["hint"]  # 1 of 2 finished failed
+    err, rows = await call(client, "list_tasks", errors_only=True)
+    assert [r["task"] for r in rows] == ["1-2_0"]
+
+
+@respx.mock
+async def test_run_status_waits_for_a_change(client):
+    mock_harbor()
+    await setup_model(client)
+    await call(client, "start_run", model="model-a", benchmark="ob")
+
+    async def finish_later():
+        await asyncio.sleep(1)
+        respx.get(f"{HARBOR}/jobs/{JOB}").mock(return_value=httpx.Response(200, json={"job": job("finished", finished=3)}))
+        respx.get(f"{HARBOR}/rollouts").mock(return_value=httpx.Response(200, json={"items": [
+            ROLLOUTS[0], ROLLOUTS[1], rollout("r3", "1-3_0", reward=1.0)], "total": 3, "next_page_token": ""}))
+
+    asyncio.create_task(finish_later())
+    err, s = await call(client, "run_status", run="latest", wait_seconds=30)
+    assert not err, s
+    assert s["changed"] is True and s["state"] == "finished" and s["finished"] == 3
+
+
+@respx.mock
+async def test_controls(client):
+    mock_harbor()
+    await setup_model(client)
+    _, s = await call(client, "start_run", model="model-a", benchmark="ob")
     conc = respx.post(f"{HARBOR}/jobs/{JOB}/concurrency").mock(return_value=httpx.Response(200, json={"job": job(concurrency=8)}))
-    assert (await client.post(f"/api/runs/{run_id}/concurrency", json={"concurrency": 8})).status_code == 200
-    assert json.loads(conc.calls[0].request.content) == {"concurrency": 8}
-    assert (await client.post(f"/api/runs/{run_id}/concurrency", json={"concurrency": 0})).status_code == 422
-
+    err, _ = await call(client, "set_concurrency", run=s["run_id"], concurrency=8)
+    assert not err and json.loads(conc.calls[0].request.content) == {"concurrency": 8}
+    err, _ = await call(client, "set_concurrency", run=s["run_id"], concurrency=0)
+    assert err
     cancel = respx.post(f"{HARBOR}/jobs/{JOB}/cancel").mock(return_value=httpx.Response(200, json={"job": job("cancelling")}))
-    assert (await client.post(f"/api/runs/{run_id}/cancel", json={"force": True})).status_code == 200
+    await call(client, "cancel_run", run="latest", force=True)
     assert json.loads(cancel.calls[0].request.content) == {"force": True}
+    respx.get(f"{HARBOR}/rollouts").mock(return_value=httpx.Response(200, json={"items": [
+        ROLLOUTS[0], ROLLOUTS[1], rollout("r3", "1-3_0", reward=0.0)], "total": 3, "next_page_token": ""}))
+    retry = respx.post(f"{HARBOR}/rollouts/r2/retry").mock(return_value=httpx.Response(200, json={"rollout_id": "r2b"}))
+    err, retried = await call(client, "retry_errors", run="latest")
+    assert retried == ["1-2_0"] and retry.called
 
 
 @respx.mock
-async def test_retry_errors_retries_only_failed_latest_attempts(client):
-    model_id = await add_model(client)
-    respx.post(f"{HARBOR}/jobs/submit").mock(return_value=httpx.Response(200, json={"job_id": JOB}))
-    run_id = (await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "ob"})).json()["run_id"]
-    respx.get(f"{HARBOR}/jobs/{JOB}").mock(return_value=httpx.Response(200, json={"job": job("finished", n_finished=3)}))
-    respx.get(f"{HARBOR}/rollouts").mock(return_value=httpx.Response(200, json={"items": [
-        rollout("r1", "1-1_0", reward=0.0), rollout("r2", "1-2_0", reward=None, error="AgentTimeoutError"),
-        rollout("r3", "1-3_0", reward=1.0)], "total": 3, "next_page_token": ""}))
-    retry = respx.post(f"{HARBOR}/rollouts/r2/retry").mock(return_value=httpx.Response(200, json={"rollout_id": "r2b"}))
-    r = await client.post(f"/api/runs/{run_id}/retry-errors")
-    assert r.json() == {"retried": ["1-2_0"]} and retry.called
+async def test_task_files_steps_and_detail(client, work):
+    mock_harbor()
+    await setup_model(client)
+    await call(client, "start_run", model="model-a", benchmark="ob")
+    d = work / "harbor-serve" / "files" / "rollouts" / "r2" / "1-2_0__AbC"
+    (d / "agent").mkdir(parents=True)
+    (d / "verifier").mkdir()
+    (d / "exception.txt").write_text("Traceback ...\nAgentTimeoutError: agent ran over 900 s\n")
+    (d / "verifier" / "test-stdout.txt").write_text("checks: 0/1\n")
+    (d / "trial.log").write_text("line\n" * 1000)
+    (d / "agent" / "trajectory.json").write_text(json.dumps({"steps": [
+        {"step_id": "1", "source": "user", "message": "task"},
+        {"step_id": "2", "source": "agent", "message": "Analysis: look\nPlan: ls", "reasoning_content": "hmm",
+         "tool_calls": [{"function_name": "bash_command", "arguments": {"keystrokes": "ls -la\n", "duration": 1}}],
+         "observation": {"results": [{"content": "a.xlsx\n"}]}, "metrics": {"prompt_tokens": 10}}],
+        "final_metrics": {"total_prompt_tokens": 10}}))
+    err, detail = await call(client, "task_detail", run="latest", task="1-2_0")
+    assert not err, detail
+    assert "AgentTimeoutError" in detail["exception"] and detail["verifier_output"] == "checks: 0/1\n"
+    assert detail["agent_steps"] == 2 and detail["last_step"].startswith("Analysis")
+    assert {f["path"] for f in detail["files"]} >= {"trial.log", "agent/trajectory.json", "exception.txt"}
+    err, steps = await call(client, "task_steps", run="latest", task="1-2_0", last=1)
+    assert steps["total_steps"] == 2 and steps["steps"][0]["commands"] == ["ls -la\n"]
+    assert steps["steps"][0]["observation"] == "a.xlsx"
+    err, f = await call(client, "read_task_file", run="latest", task="1-2_0", path="trial.log", max_bytes=10)
+    assert f["content"] == "line\nline\n" and f["truncated"] and f["bytes"] == 5000
+    err, text = await call(client, "read_task_file", run="latest", task="1-2_0", path="../../../../data/keys")
+    assert err and "no file" in text
+    err, text = await call(client, "task_detail", run="latest", task="nope")
+    assert err and "list_tasks" in text
+    err, peek = await call(client, "peek_task", run="latest", task="1-2_0")
+    assert peek["state"] == "finished" and "not running" in peek["note"]
+
+
+@respx.mock
+async def test_check_model_reports_answer_or_error(client):
+    mock_harbor()
+    await setup_model(client)
+    completion = respx.post("http://gw/v1/chat/completions").mock(return_value=httpx.Response(200, json={
+        "choices": [{"message": {"content": "OK", "reasoning_content": "think"}, "finish_reason": "stop"}],
+        "usage": {"total_tokens": 9}}))
+    err, check = await call(client, "check_model", model="model-a")
+    assert not err and check["ok"] and check["reply"] == "OK" and check["reasoning_chars"] == 5
+    sent = json.loads(completion.calls[0].request.content)
+    assert sent["temperature"] == 0.6 and sent["top_p"] == 0.95 and sent["reasoning_effort"] == "high"
+    assert completion.calls[0].request.headers["Authorization"] == "Bearer sk-secret"
+    respx.post("http://gw/v1/chat/completions").mock(return_value=httpx.Response(400, json={"error": "unknown parameter reasoning_effort"}))
+    err, check = await call(client, "check_model", model="model-a")
+    assert not err and not check["ok"] and "unknown parameter" in check["error"]
 
 
 @respx.mock
 async def test_harbor_down_keeps_last_known_state(client):
-    model_id = await add_model(client)
-    respx.post(f"{HARBOR}/jobs/submit").mock(return_value=httpx.Response(200, json={"job_id": JOB}))
-    run_id = (await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "ob"})).json()["run_id"]
+    mock_harbor()
+    await setup_model(client)
+    await call(client, "start_run", model="model-a", benchmark="ob")
     respx.get(f"{HARBOR}/jobs/{JOB}").mock(side_effect=httpx.ConnectError("refused"))
+    respx.get(f"{HARBOR}/jobs").mock(side_effect=httpx.ConnectError("refused"))
+    err, s = await call(client, "run_status", run="latest")
+    assert not err and "unreachable" in s["harbor_error"]
+    err, o = await call(client, "overview")
+    assert not err, o
+    assert o["harbor"] != "ok"
+
+
+# ---------------------------------------------------------------- REST: the dashboard
+
+@respx.mock
+async def test_dashboard_routes(client):
+    mock_harbor()
+    await setup_model(client)
+    model_id = (await client.get("/api/models")).json()[0]["model_id"]
+    r = await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "ob", "concurrency": 2})
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run_id"]
     d = (await client.get(f"/api/runs/{run_id}")).json()
-    assert d["harbor_error"] and "unreachable" in d["harbor_error"] and d["run"]["state"] == "queued"
-    assert (await client.get("/api/index")).status_code == 200
-
-
-@respx.mock
-async def test_endpoint_models_lists_what_the_endpoint_offers(client):
-    route = respx.get("http://gw/v1/models").mock(return_value=httpx.Response(200, json={"object": "list", "data": [
-        {"id": "org/model-b", "owned_by": "vllm", "max_model_len": 262144}, {"id": "org/model-a"}]}))
-    ep = (await client.post("/api/endpoints", json={"name": "gw", "base_url": "http://gw/v1", "api_key": "sk-secret"})).json()
-    r =await client.get(f"/api/endpoints/{ep['endpoint_id']}/models")
-    assert r.json() == [{"id": "org/model-a", "context_tokens": None, "owned_by": None},
-                        {"id": "org/model-b", "context_tokens": 262144, "owned_by": "vllm"}]
-    assert route.calls[0].request.headers["Authorization"] == "Bearer sk-secret"
-    respx.get("http://gw/v1/models").mock(side_effect=httpx.ConnectError("refused"))
-    r = await client.get(f"/api/endpoints/{ep['endpoint_id']}/models")
-    assert r.status_code == 502 and "host.docker.internal" in r.json()["detail"]
-    assert (await client.get("/api/endpoints/ep-nope/models")).status_code == 404
-
-
-@respx.mock
-async def test_base_url_without_v1_is_corrected(client):
-    respx.get("https://gw.example/models").mock(return_value=httpx.Response(307))
-    respx.get("https://gw.example/v1/models").mock(return_value=httpx.Response(200, json={"data": [{"id": "m1"}]}))
-    ep = (await client.post("/api/endpoints", json={"name": "gw", "base_url": "https://gw.example/", "api_key": "k"})).json()
-    assert ep["base_url"] == "https://gw.example/v1"
-    # an endpoint stored without /v1 (added before, or down at the time) is corrected when its models are listed
-    await client.app_store.set_base_url(ep["endpoint_id"], "https://gw.example")
-    assert [m["id"] for m in (await client.get(f"/api/endpoints/{ep['endpoint_id']}/models")).json()] == ["m1"]
-    assert (await client.get("/api/endpoints")).json()[0]["base_url"] == "https://gw.example/v1"
-
-
-async def test_mcp_lists_the_api_as_tools(client):
-    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
-    r = await client.post("/mcp/", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
-    assert r.status_code == 200, r.text
-    r = await client.post("/mcp/", headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    names = {t["name"] for t in r.json()["result"]["tools"]}
-    assert {"start_run", "change_concurrency", "index", "get_run", "add_model", "retry_errors"} <= names
-    r = await client.post("/mcp/", headers=headers, json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                                                          "params": {"name": "list_benchmarks", "arguments": {}}})
-    assert "officebench100/1.0.0" in r.text
+    assert d["concurrency"] == 2 and [t["task"] for t in d["tasks"]] == TASKS
+    index = (await client.get("/api/index")).json()
+    ob = next(c for c in index[0]["cells"] if c["benchmark_key"] == "ob")
+    assert ob["run"]["run_id"] == run_id
+    assert (await client.post("/api/runs", json={"model_id": "m-nope", "benchmark_key": "ob"})).status_code == 404
+    assert (await client.post(f"/api/runs/{run_id}/concurrency", json={"concurrency": 0})).status_code == 422
+    bench = (await client.get("/api/benchmarks")).json()
+    assert next(b for b in bench if b["key"] == "ob")["n_tasks"] == 3
+    assert next(b for b in bench if b["key"] == "oqa")["prepared"] is False

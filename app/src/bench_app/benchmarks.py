@@ -5,6 +5,7 @@ accuracy/host/prepare_datasets.sh) plus the agent that runs it, as accuracy/host
 the command line. The job configuration below is what `harbor job init` writes for the same flags.
 """
 import json
+import tomllib
 from pathlib import Path
 from typing import Literal
 
@@ -79,6 +80,28 @@ def task_names(benchmark: Benchmark, settings: Settings) -> list[str]:
     if missing:
         raise TaskSetMissing(f"{benchmark.title}: {len(missing)} listed tasks are not in {root}, e.g. {missing[0]}")
     return listed
+
+
+def agent_network(task_dir: Path) -> str:
+    """The network the agent gets in a task: 'no-network', 'allowlist' or 'public' (Harbor's rules: the [agent]
+    override, else [environment].network_mode, else the deprecated allow_internet, else public)."""
+    config = tomllib.loads((task_dir / "task.toml").read_text())
+    agent, env = config.get("agent") or {}, config.get("environment") or {}
+    if agent.get("network_mode"):
+        return agent["network_mode"]
+    if env.get("network_mode"):
+        return env["network_mode"]
+    allow = env.get("allow_internet", config.get("allow_internet"))
+    return "no-network" if allow is False else "public"
+
+
+def agent_networks(benchmark: Benchmark, settings: Settings, tasks: list[str]) -> dict[str, int]:
+    """How many of the tasks give the agent which network."""
+    counts: dict[str, int] = {}
+    for t in tasks:
+        mode = agent_network(settings.work_dir / benchmark.task_dir / t)
+        counts[mode] = counts.get(mode, 0) + 1
+    return counts
 
 
 def agent_config(kind: AgentKind, model: ModelSettings, api_key: str) -> dict:

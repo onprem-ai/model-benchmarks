@@ -1,17 +1,19 @@
-"""The app: API, MCP endpoint, live view and the dashboard."""
+"""The app: MCP tools at /mcp (the primary interface, for agents), the dashboard's REST API under /api,
+the live view WebSocket and the dashboard."""
 import contextlib
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from bench_app import api, stream
 from bench_app.config import Settings, load_settings
 from bench_app.harbor import Harbor
-from bench_app.mcp_bridge import build_mcp
+from bench_app.service import Bench, BenchError
 from bench_app.store import Store
+from bench_app.tools import build_tools
 
 STATIC = Path(__file__).parent / "static"
 logging.basicConfig(level=logging.INFO)
@@ -20,32 +22,38 @@ logging.basicConfig(level=logging.INFO)
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     holder: dict = {}
+    mcp = build_tools(lambda: holder["bench"])
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.settings = settings
-        app.state.store = Store(settings.data_dir)
-        await app.state.store.open()
-        app.state.harbor = Harbor(settings.harbor_url, settings.harbor_api_key)
+        store = Store(settings.data_dir)
+        await store.open()
+        harbor = Harbor(settings.harbor_url, settings.harbor_api_key)
+        app.state.settings, app.state.store, app.state.harbor = settings, store, harbor
+        app.state.bench = holder["bench"] = Bench(settings, store, harbor)
         try:
-            async with holder["mcp"].session_manager.run():
+            async with mcp.session_manager.run():
                 yield
         finally:
-            await app.state.harbor.aclose()
+            await harbor.aclose()
 
-    app = FastAPI(title="bench-app", version="0.1.0", lifespan=lifespan,
-                  description="Runs the accuracy index benchmarks against any OpenAI-compatible API through harbor serve.")
+    app = FastAPI(title="bench-app", version="0.2.0", lifespan=lifespan,
+                  description="Runs the accuracy index benchmarks against any OpenAI-compatible API through harbor "
+                              "serve. Agents: use the MCP tools at /mcp.")
+
+    @app.exception_handler(BenchError)
+    async def bench_error(_: Request, exc: BenchError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content={"detail": str(exc)})
+
     app.include_router(api.router)
     app.include_router(stream.router)
 
     @app.get("/api/config", summary="Read the app's configuration")
     async def config() -> dict:
-        """Where harbor serve, the transcript viewer and the prepared task sets are."""
-        return {"harbor_url": settings.harbor_url, "viewer_url": settings.viewer_url,
-                "work_dir": str(settings.work_dir)}
+        return {"harbor_url": settings.harbor_url, "viewer_url": settings.viewer_url, "work_dir": str(settings.work_dir),
+                "mcp": "/mcp/"}
 
-    holder["mcp"] = build_mcp(app)
-    app.mount("/mcp", holder["mcp"].streamable_http_app())
+    app.mount("/mcp", mcp.streamable_http_app())
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     @app.get("/", include_in_schema=False)

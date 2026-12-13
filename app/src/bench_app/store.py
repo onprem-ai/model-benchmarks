@@ -139,6 +139,13 @@ class Store:
     async def set_base_url(self, endpoint_id: str, base_url: str) -> None:
         await self._write("UPDATE endpoints SET base_url = ? WHERE endpoint_id = ?", (base_url, endpoint_id))
 
+    async def remove_model(self, model_id: str) -> None:
+        await self._write("DELETE FROM models WHERE model_id = ?", (model_id,))
+
+    async def remove_endpoint(self, endpoint_id: str) -> None:
+        await self._write("DELETE FROM endpoints WHERE endpoint_id = ?", (endpoint_id,))
+        self._key_file(endpoint_id).unlink(missing_ok=True)
+
     def api_key(self, endpoint_id: str) -> str:
         return self._key_file(endpoint_id).read_text().strip()
 
