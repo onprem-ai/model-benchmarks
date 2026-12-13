@@ -17,7 +17,8 @@
 # OfficeQA needs the corpus, which Databricks gates on Hugging Face: request access with your own account
 # (huggingface.co/datasets/databricks/officeqa, granted at once), then give either
 #   HF_TOKEN_FILE=<file with your Hugging Face token>  to build the corpus image here, or
-#   OFFICEQA_CORPUS_IMAGE=<name>@sha256:<digest>       for an image you built before.
+#   OFFICEQA_CORPUS_IMAGE=<name>@sha256:<digest>       for an image in a private registry, or
+#   OFFICEQA_CORPUS_IMAGE=officeqa-corpus:<tag>         for the local image an earlier run built.
 # Without either, OfficeQA is skipped with a message.
 #
 # Then run the reference solutions (they must all pass before a model runs):
@@ -76,7 +77,12 @@ prepare_officeqa() {
   if [ -n "$image" ]; then
     case "$image" in
       *@sha256:*) ;;
-      *) echo "OFFICEQA_CORPUS_IMAGE must be pinned by digest (name@sha256:...), got: $image" >&2; exit 1 ;;
+      officeqa-corpus:*)
+        if ! docker image inspect "$image" >/dev/null 2>&1; then
+          echo "OFFICEQA_CORPUS_IMAGE $image is not a local image; build it with HF_TOKEN_FILE" >&2; exit 1
+        fi ;;
+      *) echo "OFFICEQA_CORPUS_IMAGE must be pinned by digest (name@sha256:...) or be a local" \
+              "officeqa-corpus:<tag> this script built, got: $image" >&2; exit 1 ;;
     esac
   else
     local dl="$office/.officeqa-download" ctx="$office/.ctx-officeqa"
@@ -106,7 +112,12 @@ prepare_officeqa() {
     python3 -I -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["tolerance"]=0.0; json.dump(c,open(p,"w"),indent=1)' \
       "$d/tests/config.json"
     cp "$here/adapters/officeqa_tolerances.py" "$d/tests/tolerances.py"
-    printf '\npython3 /tests/tolerances.py\n' >> "$d/tests/test.sh"
+    # test.sh ends with "exit 0": the call goes before that line, or it never runs.
+    python3 -I -c 'import sys
+p = sys.argv[1]; lines = open(p).read().rstrip("\n").split("\n")
+if lines[-1].strip() != "exit 0":
+    sys.exit(f"{p}: expected the last line to be exit 0, found: {lines[-1]!r}")
+open(p, "w").write("\n".join(lines[:-1] + ["python3 /tests/tolerances.py", "exit 0"]) + "\n")' "$d/tests/test.sh"
   done
   echo "officeqa-pro133: allow_internet = false, tolerance 0.0, docker_image = $image"
 }
