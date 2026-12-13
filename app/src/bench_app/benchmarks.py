@@ -34,8 +34,8 @@ BENCHMARKS: list[Benchmark] = [
               task_dir="datasets/swe-polyglot60", task_list="tasks/swe-bench-polyglot60-ids.txt", agent="mini-swe-agent"),
     Benchmark(id="aider-polyglot/1.0", key="aider", suite="coding", title="Aider Polyglot (225)",
               task_dir="datasets/aider-polyglot", agent="aider",
-              note="harbor serve runs only built-in agents: Aider sends its own default sampling (temperature 0), "
-                   "not the model's; the command line run uses aider_settings_agent.py"),
+              note="Aider gets the model's sampling through the extra_params option of our Harbor fork (the "
+                   "command line run uses aider_settings_agent.py), plus a 32768 token output limit"),
     Benchmark(id="spreadsheetbench-verified150/1.0.0", key="ssb", suite="office", title="SpreadsheetBench (150)",
               task_dir="office/spreadsheetbench-verified150", agent="terminus-2"),
     Benchmark(id="officebench100/1.0.0", key="ob", suite="office", title="OfficeBench (100)",
@@ -136,7 +136,17 @@ def agent_config(kind: AgentKind, model: ModelSettings, api_key: str) -> dict:
         env = {"OPENAI_API_KEY": api_key, "OPENAI_API_BASE": model.base_url, "OPENAI_BASE_URL": model.base_url}
         return {"name": "mini-swe-agent", "model_name": name, "kwargs": kwargs, "env": env}
     if kind == "aider":
-        return {"name": "aider", "model_name": name, "kwargs": {"version": "0.86.2"},
+        # extra_params (our Harbor fork): what aider_settings_agent.py adds on the command line, plus the same
+        # output limit the other agents have. Without them Aider sends temperature 0 and no limit, and a
+        # reasoning model can loop until the agent timeout.
+        params: dict = {"max_tokens": MAX_OUTPUT_TOKENS}
+        if model.temperature is not None:
+            params["temperature"] = model.temperature
+        if model.top_p is not None:
+            params["top_p"] = model.top_p
+        if effort:
+            params["extra_body"] = {"reasoning_effort": effort}
+        return {"name": "aider", "model_name": name, "kwargs": {"version": "0.86.2", "extra_params": params},
                 "env": {"OPENAI_API_KEY": api_key, "OPENAI_API_BASE": model.base_url}}
     raise ValueError(f"unknown agent {kind}")
 
