@@ -14,7 +14,7 @@ The platform reads and shows them; it does not run what is here.
 | Directory | Family | What |
 |---|---|---|
 | `performance/` | performance | the load generator, its workloads, data sets and call presets (to come, see onprem-ai/platform#63) |
-| `accuracy/agentic/` | accuracy | agentic benchmarks: a model works as an agent on public tasks, suites `coding` and `office` |
+| `accuracy/` | accuracy | agentic benchmarks: a model works as an agent on public tasks, suites `coding` and `office` |
 
 A directory sorts runs, not single figures. The OCR and decision runs of the load generator also
 give an accuracy figure, from the full pass after their levels: that figure belongs to the
