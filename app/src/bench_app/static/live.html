@@ -22,7 +22,9 @@
   #error { display: none; padding: 4px 10px; background: #2a1010; color: #ff8a8a; font-size: 12px; flex-shrink: 0; }
   /* FIXED GRID: cells keep their size whatever the terminals hold (height 0 + flex on the body). */
   #grid { flex: 1 1 auto; min-height: 0; display: grid; gap: 4px; padding: 4px; }
-  .card { display: flex; flex-direction: column; min-height: 0; height: 100%; border: 1px solid #333; background: #0a0a0a; overflow: hidden; }
+  .card { display: flex; flex-direction: column; min-height: 0; height: 100%; border: 1px solid #333; background: #0a0a0a; overflow: hidden; cursor: pointer; }
+  .card:hover { border-color: #666; }
+  .single .card { cursor: default; } .single .card:hover { border-color: #333; }
   .card-head { display: flex; gap: 8px; align-items: center; padding: 2px 6px; background: #111; font-size: 11px; flex-shrink: 0; white-space: nowrap; overflow: hidden; }
   .card-head .task { color: #e6e6e6; overflow: hidden; text-overflow: ellipsis; }
   .card-head .phase { color: #b38cff; margin-left: auto; }
@@ -38,56 +40,88 @@
 <div id="top">
   <b id="title">live</b><span id="status">connecting</span>
   <span class="ctrl" id="layout"><button data-cols="0" class="active">auto</button><button data-cols="2">2</button><button data-cols="3">3</button><button data-cols="4">4</button></span>
-  <span class="ctrl" id="font"><button data-size="9">9</button><button data-size="11" class="active">11</button><button data-size="13">13</button></span>
+  <span class="ctrl" id="scale" title="font size: every terminal shows 80 columns across its width, scaled by this"><button data-scale="0.6">60%</button><button data-scale="0.8">80%</button><button data-scale="1">100%</button><button data-scale="1.2">120%</button><button data-scale="1.4">140%</button></span>
   <span id="meta"></span>
 </div>
 <div id="error" role="alert"></div>
 <div id="grid"><div id="empty">Waiting for running tasks ...</div></div>
 <script>
 "use strict";
-const runId = new URLSearchParams(location.search).get("run");
+// Font size: like a VGA text screen (640 px wide, 80 columns of an 8x16 font), every terminal shows 80 columns
+// across its own width, so more terminals mean a smaller font. The scale (60 to 140 %, steps of 20 %) changes it
+// from there. ?task=<id> shows that one task alone (clicking a terminal opens that).
+const params = new URLSearchParams(location.search);
+const runId = params.get("run");
+const onlyTask = params.get("task");
+const COLUMNS = 80;
+const FONT = '"SF Mono", Menlo, "Cascadia Code", Consolas, "DejaVu Sans Mono", monospace';
 const grid = document.getElementById("grid");
-const tiles = new Map(); // trial -> {card, term, fit, head, foot}
-let fontSize = 11, cols = 0;
+const tiles = new Map(); // trial -> {card, term, fit, head, foot, task}
+let cols = 0;
+let scale = parseFloat(localStorage.getItem("live-scale") || "1");
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
+// width of one character per pixel of font size, measured once for the font the terminals use
+const CHAR_RATIO = (() => {
+  const ctx = document.createElement("canvas").getContext("2d");
+  ctx.font = `100px ${FONT}`;
+  return ctx.measureText("M".repeat(10)).width / 1000 || 0.6;
+})();
+
+function fontFor(width) {
+  return Math.max(5, Math.min(40, Math.floor((width / (COLUMNS * CHAR_RATIO)) * scale * 2) / 2));
+}
+
 function layout() {
   const n = Math.max(tiles.size, 1);
-  const c = cols || Math.min(4, Math.ceil(Math.sqrt(n * 1.6)));
+  const c = onlyTask ? 1 : (cols || Math.min(4, Math.ceil(Math.sqrt(n * 1.6))));
   const r = Math.ceil(n / c);
   grid.style.gridTemplateColumns = `repeat(${c}, minmax(0, 1fr))`;
   grid.style.gridTemplateRows = `repeat(${r}, minmax(0, 1fr))`;
-  requestAnimationFrame(() => tiles.forEach((t) => { try { t.fit.fit(); } catch (e) { /* hidden card: fits on the next layout */ } }));
+  requestAnimationFrame(() => tiles.forEach((t) => {
+    const width = t.card.querySelector(".card-body").clientWidth;
+    if (!width) return; // hidden: fits on the next layout
+    const size = fontFor(width);
+    if (t.term.options.fontSize !== size) t.term.options.fontSize = size;
+    try { t.fit.fit(); } catch (e) { /* not rendered yet */ }
+  }));
 }
 
 function addTile(tile) {
   document.getElementById("empty")?.remove();
   const card = document.createElement("div");
   card.className = "card";
+  card.title = onlyTask ? "" : "open this terminal alone in a new tab";
   card.innerHTML = `<div class="card-head"><span class="task">${esc(tile.task)}</span><span class="phase"></span></div>
     <div class="card-body"></div><div class="card-foot"></div>`;
   grid.appendChild(card);
-  const term = new Terminal({ fontSize, convertEol: true, disableStdin: true, cursorBlink: false, scrollback: 2000,
-    theme: { background: "#0a0a0a", foreground: "#c8c8c8" } });
+  const term = new Terminal({ fontSize: 11, fontFamily: FONT, convertEol: true, disableStdin: true, cursorBlink: false,
+    scrollback: 2000, theme: { background: "#0a0a0a", foreground: "#c8c8c8" } });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(card.querySelector(".card-body"));
   if (!tile.container) card.querySelector(".card-body").insertAdjacentHTML("beforeend", '<div class="nopane">starting container ...</div>');
+  if (!onlyTask) card.addEventListener("click", () => {
+    if (String(window.getSelection()) || term.hasSelection()) return; // selecting text is not a click
+    window.open(`live.html?run=${encodeURIComponent(runId)}&task=${encodeURIComponent(tile.task)}`, "_blank");
+  });
   tiles.set(tile.trial, { card, term, fit, head: card.querySelector(".phase"), foot: card.querySelector(".card-foot"), task: tile.task });
 }
 
 function onTick(message) {
   const seen = new Set();
+  let changed = false;
   for (const tile of message.tiles) {
+    if (onlyTask && tile.task !== onlyTask) continue;
     seen.add(tile.trial);
-    if (!tiles.has(tile.trial)) addTile(tile);
+    if (!tiles.has(tile.trial)) { addTile(tile); changed = true; }
     const t = tiles.get(tile.trial);
     t.head.textContent = tile.phase || "";
     if (tile.container) t.card.querySelector(".nopane")?.remove();
   }
   for (const [trial, t] of tiles) {
-    if (!seen.has(trial)) { t.term.dispose(); t.card.remove(); tiles.delete(trial); }
+    if (!seen.has(trial)) { t.term.dispose(); t.card.remove(); tiles.delete(trial); changed = true; }
   }
   for (const u of message.updates) {
     const t = [...tiles.values()].find((x) => x.task === u.task);
@@ -95,14 +129,17 @@ function onTick(message) {
     if (u.pane) { if (u.reset) t.term.reset(); t.term.write(u.pane); }
     if (u.trajectory) t.foot.textContent = `step ${u.trajectory.step}: ${u.trajectory.summary}`;
   }
-  document.getElementById("meta").textContent = `${tiles.size} running`;
-  if (!tiles.size && !document.getElementById("empty")) grid.innerHTML = '<div id="empty">No task of this run is running.</div>';
-  layout();
+  document.getElementById("meta").textContent = onlyTask ? "" : `${tiles.size} running`;
+  if (!tiles.size && !document.getElementById("empty")) {
+    grid.innerHTML = `<div id="empty">${onlyTask ? `Task ${esc(onlyTask)} is not running (finished, or not started yet).` : "No task of this run is running."}</div>`;
+  }
+  if (changed) layout();
 }
 
 function connect() {
   const status = document.getElementById("status");
-  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/runs/${encodeURIComponent(runId)}/live`);
+  const query = onlyTask ? `?task=${encodeURIComponent(onlyTask)}` : "";
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/runs/${encodeURIComponent(runId)}/live${query}`);
   ws.onopen = () => { status.textContent = "live"; status.className = "live"; };
   ws.onmessage = (event) => {
     const message = JSON.parse(event.data);
@@ -114,18 +151,24 @@ function connect() {
   ws.onclose = () => { status.textContent = "reconnecting"; status.className = "off"; setTimeout(connect, 2000); };
 }
 
+function mark(group, attr, value) {
+  document.querySelectorAll(`#${group} button`).forEach((x) => x.classList.toggle("active", x.dataset[attr] === String(value)));
+}
 document.querySelectorAll("#layout button").forEach((b) => b.addEventListener("click", () => {
-  document.querySelectorAll("#layout button").forEach((x) => x.classList.toggle("active", x === b));
-  cols = parseInt(b.dataset.cols, 10); layout();
+  cols = parseInt(b.dataset.cols, 10); mark("layout", "cols", cols); layout();
 }));
-document.querySelectorAll("#font button").forEach((b) => b.addEventListener("click", () => {
-  document.querySelectorAll("#font button").forEach((x) => x.classList.toggle("active", x === b));
-  fontSize = parseInt(b.dataset.size, 10); tiles.forEach((t) => (t.term.options.fontSize = fontSize)); layout();
+document.querySelectorAll("#scale button").forEach((b) => b.addEventListener("click", () => {
+  scale = parseFloat(b.dataset.scale); localStorage.setItem("live-scale", String(scale)); mark("scale", "scale", scale); layout();
 }));
+mark("scale", "scale", scale);
+if (onlyTask) { document.body.classList.add("single"); document.getElementById("layout").style.display = "none"; }
 window.addEventListener("resize", layout);
 
 fetch(`/api/runs/${encodeURIComponent(runId)}`).then((r) => r.json()).then((d) => {
-  if (d.run) document.getElementById("title").textContent = `${d.benchmark.title} · ${d.model.name}`;
+  if (!d.run) return;
+  const title = `${d.benchmark.title} · ${d.model.name}`;
+  document.getElementById("title").textContent = onlyTask ? `${onlyTask} · ${title}` : title;
+  document.title = onlyTask ? `${onlyTask}: live` : "bench-app: live";
 });
 connect();
 </script>

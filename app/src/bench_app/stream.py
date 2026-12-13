@@ -84,13 +84,16 @@ def _summary(trajectory_text: str) -> dict | None:
 class Viewer:
     """One browser connection: its own read positions, so every viewer gets the full picture."""
 
-    def __init__(self):
+    def __init__(self, task: str | None = None):
+        self.task = task  # only this task (a viewer of one terminal)
+        self.first_read = FIRST_READ_BYTES * 4 if task else FIRST_READ_BYTES
         self.pane_size: dict[str, int] = {}
         self.trajectory_mtime: dict[str, int] = {}
 
     async def tick(self, harbor, job_id: str) -> dict:
         rollouts = await harbor.rollouts(job_id)
-        running = [r for r in rollouts if r["state"] in ("running", "cancelling")]
+        running = [r for r in rollouts if r["state"] in ("running", "cancelling")
+                   and (self.task is None or r["task"]["name"] == self.task)]
         containers = await _containers()
         tiles, fetch = [], []
         for r in running:
@@ -110,7 +113,7 @@ class Viewer:
             seen = self.pane_size.get(container)
             if pane_size and (seen is None or pane_size > seen):
                 start = 0 if seen is None else seen
-                command = (f"tail -c {FIRST_READ_BYTES} {PANE}" if seen is None
+                command = (f"tail -c {self.first_read} {PANE}" if seen is None
                            else f"tail -c +{start + 1} {PANE}")
                 chunk = await _exec(container, command)
                 if chunk:
@@ -137,7 +140,7 @@ async def live(ws: WebSocket, run_id: str):
         await ws.send_text(json.dumps({"type": "error", "message": f"run {run_id} does not exist"}))
         await ws.close()
         return
-    viewer, last_error = Viewer(), None
+    viewer, last_error = Viewer(ws.query_params.get("task") or None), None
     try:
         while True:
             try:
