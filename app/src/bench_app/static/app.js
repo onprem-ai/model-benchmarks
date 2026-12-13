@@ -179,14 +179,17 @@ async function showRun(runId) {
 // ------------------------------------------------------------------ endpoints and models
 async function showSetup() {
   setNav("setup");
-  const [endpoints, models] = await Promise.all([api("/api/endpoints"), api("/api/models")]);
+  const [endpoints, models, runs] = await Promise.all([api("/api/endpoints"), api("/api/models"), api("/api/runs")]);
   const epName = Object.fromEntries(endpoints.map((e) => [e.endpoint_id, e.name]));
+  const runCount = {};
+  runs.forEach((r) => { runCount[r.model_id] = (runCount[r.model_id] || 0) + 1; });
+  const editButton = (kind, id) => `<button class="small" data-edit="${kind}" data-id="${esc(id)}">Edit</button>`;
   view.innerHTML = `<h1>Endpoints and models</h1>
   <p class="sub">An endpoint is any OpenAI-compatible API; a model is one model it serves, with the sampling values its publisher recommends.</p>
   <div class="grid2">
    <div class="panel"><h2 style="margin-top:0">Endpoints</h2>
-    <table><thead><tr><th>Name</th><th>Base URL</th></tr></thead><tbody>
-    ${endpoints.map((e) => `<tr><td>${esc(e.name)}</td><td class="mono">${esc(e.base_url)}</td></tr>`).join("") || '<tr><td colspan="2" class="muted">None yet.</td></tr>'}
+    <table><thead><tr><th>Name</th><th>Base URL</th><th></th></tr></thead><tbody>
+    ${endpoints.map((e) => `<tr><td>${esc(e.name)}</td><td class="mono">${esc(e.base_url)}</td><td>${editButton("endpoint", e.endpoint_id)}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">None yet.</td></tr>'}
     </tbody></table>
     <h2>Add an endpoint</h2>
     <form id="ep-form">
@@ -195,9 +198,10 @@ async function showSetup() {
      <label>API key (stored in a file, never shown again)<input name="api_key" type="password" required autocomplete="off"></label>
      <div><button class="primary">Add endpoint</button></div></form></div>
    <div class="panel"><h2 style="margin-top:0">Models</h2>
-    <table><thead><tr><th>Name</th><th>Endpoint</th><th>Model name</th><th>Sampling</th><th>Context</th></tr></thead><tbody>
+    <table><thead><tr><th>Name</th><th>Endpoint</th><th>Model name</th><th>Sampling</th><th>Context</th><th></th></tr></thead><tbody>
     ${models.map((m) => `<tr><td>${esc(m.name)}</td><td>${esc(epName[m.endpoint_id])}</td><td class="mono">${esc(m.served_model_name)}</td>
-      <td class="mono">t=${m.temperature ?? "–"} p=${m.top_p ?? "–"} ${esc(m.reasoning_effort ?? "")}</td><td class="mono">${m.context_tokens}</td></tr>`).join("") || '<tr><td colspan="5" class="muted">None yet.</td></tr>'}
+      <td class="mono">t=${m.temperature ?? "–"} p=${m.top_p ?? "–"} ${esc(m.reasoning_effort ?? "")}</td><td class="mono">${m.context_tokens}</td>
+      <td>${editButton("model", m.model_id)}</td></tr>`).join("") || '<tr><td colspan="6" class="muted">None yet.</td></tr>'}
     </tbody></table>
     <h2>Add a model</h2>
     <form id="m-form">
@@ -212,7 +216,12 @@ async function showSetup() {
      <div class="row"><label>Context tokens<input name="context_tokens" id="m-context" type="number" min="1" required value="131072"></label>
       <label>Card (deploy profile path, optional)<input name="card" placeholder="nvidia-rtx-pro-6000-blackwell/..."></label></div>
      <div><button class="primary" ${endpoints.length ? "" : "disabled title='add an endpoint first'"}>Add model</button></div></form></div>
-  </div>`;
+  </div>
+  <dialog id="edit"><form id="edit-form" method="dialog"></form></dialog>`;
+  view.querySelectorAll("[data-edit]").forEach((b) => b.addEventListener("click", () => {
+    if (b.dataset.edit === "endpoint") editEndpoint(endpoints.find((e) => e.endpoint_id === b.dataset.id));
+    else editModel(models.find((m) => m.model_id === b.dataset.id), endpoints, runCount[b.dataset.id] || 0);
+  }));
   const submit = (id, path, convert) => document.getElementById(id).addEventListener("submit", async (event) => {
     event.preventDefault();
     const body = convert(Object.fromEntries(new FormData(event.target)));
@@ -259,6 +268,72 @@ async function showSetup() {
     context_tokens: parseInt(b.context_tokens, 10),
     card: b.card || null,
   }));
+}
+
+// One dialog for both edits: fill the form, send the change (PATCH) or remove (DELETE), then show the page again.
+function openEdit(title, fields, { save, remove, removeHint }) {
+  const dialog = document.getElementById("edit");
+  const form = document.getElementById("edit-form");
+  form.innerHTML = `<h2 style="margin-top:0">${esc(title)}</h2>${fields}
+    <div class="row"><button class="primary" value="save">Save</button><button value="cancel" formnovalidate>Cancel</button>
+     <button class="danger" value="remove" formnovalidate style="margin-left:auto" ${removeHint ? `disabled title="${esc(removeHint)}"` : ""}>Remove</button></div>`;
+  form.onsubmit = async (event) => {
+    const action = event.submitter?.value;
+    if (action === "cancel") return;
+    event.preventDefault();
+    try {
+      if (action === "remove") {
+        if (!confirm(`Remove ${title.replace(/^Edit /, "")}?`)) return;
+        toast((await remove()).message);
+      } else {
+        const result = await save(Object.fromEntries(new FormData(form)));
+        toast(result?.models_error ? `Saved. ${result.models_error}` : "Saved.", !!result?.models_error);
+      }
+      dialog.close();
+      route();
+    } catch (error) { toast(error.message, true); }
+  };
+  dialog.showModal();
+}
+
+function editEndpoint(e) {
+  const path = `/api/endpoints/${encodeURIComponent(e.endpoint_id)}`;
+  openEdit(`Edit endpoint ${e.name}`, `
+    <label>Name<input name="name" required value="${esc(e.name)}"></label>
+    <label>Base URL<input name="base_url" required pattern="https?://.*" value="${esc(e.base_url)}"></label>
+    <label>API key (empty keeps the stored one)<input name="api_key" type="password" autocomplete="off"></label>`, {
+    save: (b) => api(path, { method: "PATCH", body: {
+      name: b.name, base_url: b.base_url === e.base_url ? null : b.base_url, api_key: b.api_key || null } }),
+    remove: () => api(path, { method: "DELETE" }),
+  });
+}
+
+function editModel(m, endpoints, nRuns) {
+  const path = `/api/models/${encodeURIComponent(m.model_id)}`;
+  const fixed = nRuns ? `disabled title="fixed: the model has ${nRuns} runs"` : "";
+  openEdit(`Edit model ${m.name}`, `
+    ${nRuns ? `<div class="note">This model has ${nRuns} runs: name, endpoint and card can change; for other sampling values add a new model.</div>` : ""}
+    <label>Name in the index<input name="name" required value="${esc(m.name)}"></label>
+    <label>Endpoint<select name="endpoint_id">${endpoints.map((e) => `<option value="${esc(e.endpoint_id)}" ${e.endpoint_id === m.endpoint_id ? "selected" : ""}>${esc(e.name)}</option>`).join("")}</select></label>
+    <label>Model name the endpoint expects<input name="served_model_name" required value="${esc(m.served_model_name)}" ${fixed}></label>
+    <div class="row"><label>Temperature<input name="temperature" type="number" step="0.05" min="0" max="2" value="${m.temperature ?? ""}" ${fixed}></label>
+     <label>top_p<input name="top_p" type="number" step="0.01" min="0.01" max="1" value="${m.top_p ?? ""}" ${fixed}></label>
+     <label>reasoning_effort<input name="reasoning_effort" value="${esc(m.reasoning_effort ?? "")}" placeholder="empty: none" ${fixed}></label></div>
+    <div class="row"><label>Context tokens<input name="context_tokens" type="number" min="1" required value="${m.context_tokens}" ${fixed}></label>
+     <label>Card (deploy profile path)<input name="card" value="${esc(m.card ?? "")}"></label></div>`, {
+    save: (b) => {
+      const body = { name: b.name, endpoint_id: b.endpoint_id, card: b.card || null, clear: b.card ? [] : ["card"] };
+      if (!nRuns) {  // disabled fields are not in the form
+        Object.assign(body, { served_model_name: b.served_model_name, context_tokens: parseInt(b.context_tokens, 10),
+          temperature: b.temperature === "" ? null : parseFloat(b.temperature),
+          top_p: b.top_p === "" ? null : parseFloat(b.top_p), reasoning_effort: b.reasoning_effort || null });
+        for (const f of ["temperature", "top_p", "reasoning_effort"]) if (body[f] === null) body.clear.push(f);
+      }
+      return api(path, { method: "PATCH", body });
+    },
+    remove: () => api(path, { method: "DELETE" }),
+    removeHint: nRuns ? `the model has ${nRuns} runs; their results stay tied to it` : null,
+  });
 }
 
 // ------------------------------------------------------------------ router

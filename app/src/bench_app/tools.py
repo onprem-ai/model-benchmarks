@@ -24,6 +24,7 @@ Start with overview: harbor state, prepared benchmarks, endpoints, models, the i
 Typical flow:
 1. add_endpoint (base URL and key; answers with the models it offers), add_model (sampling values the model's
    publisher recommends, context length), check_model (one real request with those settings).
+   update_endpoint and update_model rename or correct them later.
 2. start_run(model, benchmark, concurrency). For a quick test first: limit=3.
 3. run_status(run, wait_seconds=120) returns as soon as something changes (or at the timeout): no sleep loops.
    set_concurrency changes tasks at once while the run goes; pause_run, resume_run, cancel_run.
@@ -78,6 +79,17 @@ def build_tools(bench: "callable") -> FastMCP:
         return await bench().endpoint_models(endpoint)
 
     @mcp.tool()
+    async def update_endpoint(
+        endpoint: Annotated[str, Field(description="endpoint name or id")],
+        name: Annotated[str | None, Field(description="new name; none keeps it")] = None,
+        base_url: Annotated[str | None, Field(description="new base URL; none keeps it")] = None,
+        api_key: Annotated[str | None, Field(description="new API key, stored in a file and never returned; none keeps it")] = None,
+    ) -> EndpointAdded:
+        """Renames an endpoint or points it at a new URL or key; its models follow. A new URL or key is checked
+        against the endpoint's model list and saved even if that fails (models_error says why)."""
+        return await bench().update_endpoint(endpoint, name=name, base_url=base_url, api_key=api_key)
+
+    @mcp.tool()
     async def remove_endpoint(endpoint: Annotated[str, Field(description="endpoint name or id")]) -> str:
         """Removes an endpoint and its stored key; refused while models use it."""
         return await bench().remove_endpoint(endpoint)
@@ -93,8 +105,8 @@ def build_tools(bench: "callable") -> FastMCP:
         context_tokens: Annotated[int | None, Field(gt=0, description="maximum context; default: what the endpoint reports (an error if it reports none)")] = None,
         card: Annotated[str | None, Field(description="deploy profile path in the deployment catalog, for result files")] = None,
     ) -> Model:
-        """Adds a model of an endpoint with its sampling values. Models are fixed once they have runs: for other
-        values add a new model (another name)."""
+        """Adds a model of an endpoint with its sampling values. update_model changes it; its sampling values are
+        fixed once it has runs (then add a new model under another name)."""
         return await bench().add_model(endpoint=endpoint, served_model_name=served_model_name, name=name,
                                        temperature=temperature, top_p=top_p, reasoning_effort=reasoning_effort,
                                        context_tokens=context_tokens, card=card)
@@ -103,6 +115,27 @@ def build_tools(bench: "callable") -> FastMCP:
     async def list_models() -> list[Model]:
         """The models under test with their sampling values."""
         return await bench().store.models()
+
+    @mcp.tool()
+    async def update_model(
+        model: Annotated[str, Field(description="model name or id")],
+        name: Annotated[str | None, Field(description="new name in the index")] = None,
+        card: Annotated[str | None, Field(description="deploy profile path in the deployment catalog")] = None,
+        endpoint: Annotated[str | None, Field(description="move the model to another endpoint (name or id) that serves it")] = None,
+        served_model_name: Annotated[str | None, Field(description="the model name the endpoint expects")] = None,
+        temperature: Annotated[float | None, Field(ge=0, le=2)] = None,
+        top_p: Annotated[float | None, Field(gt=0, le=1)] = None,
+        reasoning_effort: Annotated[str | None, Field(description="low, medium, high, ...")] = None,
+        context_tokens: Annotated[int | None, Field(gt=0)] = None,
+        clear: Annotated[list[Literal["temperature", "top_p", "reasoning_effort", "card"]] | None,
+                         Field(description="fields to unset (then none is sent)")] = None,
+    ) -> Model:
+        """Changes a model; a field left out stays as it is. Name, card and endpoint can always change. The values
+        a result depends on (served_model_name, temperature, top_p, reasoning_effort, context_tokens) only while
+        the model has no runs: otherwise add the new values as another model."""
+        return await bench().update_model(model, clear=clear, name=name, card=card, endpoint=endpoint,
+                                          served_model_name=served_model_name, temperature=temperature, top_p=top_p,
+                                          reasoning_effort=reasoning_effort, context_tokens=context_tokens)
 
     @mcp.tool()
     async def remove_model(model: Annotated[str, Field(description="model name or id")]) -> str:

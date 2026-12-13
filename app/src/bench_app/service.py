@@ -367,6 +367,28 @@ class Bench:
             await self.store.set_base_url(endpoint.endpoint_id, base)
         return offered
 
+    async def update_endpoint(self, ref: str, *, name: str | None = None, base_url: str | None = None,
+                              api_key: str | None = None) -> EndpointAdded:
+        """Rename an endpoint, or point it at a new URL or key (checked against the endpoint's model list)."""
+        endpoint = await self.endpoint_ref(ref)
+        if name is not None:
+            name = name.strip()
+            if not name:
+                raise BenchError(400, "name must not be empty")
+            if any(e.name == name and e.endpoint_id != endpoint.endpoint_id for e in await self.store.endpoints()):
+                raise BenchError(409, f"an endpoint named {name!r} exists already; pick another name")
+        api_key = api_key or None  # an empty key keeps the stored one
+        base, offered, error = (base_url or endpoint.base_url).rstrip("/"), [], None
+        if base_url is not None or api_key is not None:
+            try:
+                base, offered = await self.discover(base, api_key or self.store.api_key(endpoint.endpoint_id))
+            except BenchError as exc:
+                error = f"saved, but {exc}"
+        await self.store.update_endpoint(endpoint.endpoint_id, name=name or endpoint.name, base_url=base,
+                                         api_key=api_key)
+        return EndpointAdded(endpoint=await self.store.endpoint(endpoint.endpoint_id), offered_models=offered,
+                             models_error=error)
+
     async def remove_endpoint(self, ref: str) -> str:
         endpoint = await self.endpoint_ref(ref)
         used = [m.name for m in await self.store.models() if m.endpoint_id == endpoint.endpoint_id]
@@ -396,6 +418,40 @@ class Bench:
                                           temperature=temperature, top_p=top_p,
                                           reasoning_effort=reasoning_effort or None, context_tokens=context_tokens,
                                           card=card)
+
+    # what a run's result depends on: fixed once a model has runs
+    RESULT_FIELDS = ("served_model_name", "temperature", "top_p", "reasoning_effort", "context_tokens")
+    CLEARABLE = ("temperature", "top_p", "reasoning_effort", "card")
+
+    async def update_model(self, ref: str, *, clear: list[str] | None = None, **changes) -> Model:
+        """Change a model's fields; None leaves a field as it is, clear lists the fields to unset."""
+        model = await self.model_ref(ref)
+        clear = clear or []
+        if bad := [f for f in clear if f not in self.CLEARABLE]:
+            raise BenchError(400, f"cannot clear {', '.join(bad)}; clearable: {', '.join(self.CLEARABLE)}")
+        changes = {k: v for k, v in changes.items() if v is not None}
+        if "reasoning_effort" in changes and changes["reasoning_effort"] == "":
+            del changes["reasoning_effort"]; clear.append("reasoning_effort")
+        if "endpoint" in changes:
+            changes["endpoint_id"] = (await self.endpoint_ref(changes.pop("endpoint"))).endpoint_id
+        if "name" in changes:
+            changes["name"] = changes["name"].strip()
+            if not changes["name"]:
+                raise BenchError(400, "name must not be empty")
+            if any(m.name == changes["name"] and m.model_id != model.model_id for m in await self.store.models()):
+                raise BenchError(409, f"a model named {changes['name']!r} exists already; pick another name")
+        new = model.model_copy(update={**changes, **{f: None for f in clear}})
+        changed = [f for f in self.RESULT_FIELDS if getattr(new, f) != getattr(model, f)]
+        if changed and (runs := await self.store.runs(model.model_id)):
+            raise BenchError(409, f"model {model.name!r} has {len(runs)} runs, and {', '.join(changed)} would change "
+                                  "what their results mean. Add the new settings as another model (add_model); "
+                                  "name, card and endpoint can still change here.")
+        try:
+            new = Model(**new.model_dump())  # validate (context_tokens > 0)
+        except ValueError as exc:
+            raise BenchError(400, str(exc)) from exc
+        await self.store.update_model(new)
+        return new
 
     async def remove_model(self, ref: str) -> str:
         model = await self.model_ref(ref)

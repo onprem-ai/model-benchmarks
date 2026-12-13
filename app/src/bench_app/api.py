@@ -1,5 +1,7 @@
 """The REST API for the dashboard: a thin layer over the service (service.py). Agents use the MCP tools
 (tools.py), which offer more: waiting for changes, task files and steps, the live terminal, model checks."""
+from typing import Literal
+
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
@@ -36,6 +38,22 @@ async def add_endpoint(body: EndpointCreate, request: Request) -> EndpointAdded:
     return await bench(request).add_endpoint(body.name, body.base_url, body.api_key)
 
 
+class EndpointUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    base_url: str | None = Field(default=None, pattern=r"^https?://")
+    api_key: str | None = Field(default=None, description="empty or missing keeps the stored key")
+
+
+@router.patch("/endpoints/{endpoint_id}", summary="Rename an endpoint or change its URL or key")
+async def update_endpoint(endpoint_id: str, body: EndpointUpdate, request: Request) -> EndpointAdded:
+    return await bench(request).update_endpoint(endpoint_id, **body.model_dump())
+
+
+@router.delete("/endpoints/{endpoint_id}", summary="Remove an endpoint without models")
+async def remove_endpoint(endpoint_id: str, request: Request) -> dict:
+    return {"message": await bench(request).remove_endpoint(endpoint_id)}
+
+
 @router.get("/endpoints/{endpoint_id}/models", summary="List the models an endpoint offers")
 async def endpoint_models(endpoint_id: str, request: Request) -> list[OfferedModel]:
     return await bench(request).endpoint_models(endpoint_id)
@@ -61,6 +79,30 @@ async def list_models(request: Request) -> list[Model]:
 async def add_model(body: ModelCreate, request: Request) -> Model:
     fields = body.model_dump()
     return await bench(request).add_model(endpoint=fields.pop("endpoint_id"), **fields)
+
+
+class ModelUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    card: str | None = None
+    endpoint_id: str | None = None
+    served_model_name: str | None = Field(default=None, min_length=1)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    top_p: float | None = Field(default=None, gt=0, le=1)
+    reasoning_effort: str | None = None
+    context_tokens: int | None = Field(default=None, gt=0)
+    clear: list[Literal["temperature", "top_p", "reasoning_effort", "card"]] = Field(
+        default_factory=list, description="fields to unset")
+
+
+@router.patch("/models/{model_id}", summary="Change a model (its sampling values only while it has no runs)")
+async def update_model(model_id: str, body: ModelUpdate, request: Request) -> Model:
+    fields = body.model_dump()
+    return await bench(request).update_model(model_id, endpoint=fields.pop("endpoint_id"), **fields)
+
+
+@router.delete("/models/{model_id}", summary="Remove a model without runs")
+async def remove_model(model_id: str, request: Request) -> dict:
+    return {"message": await bench(request).remove_model(model_id)}
 
 
 @router.post("/models/{model_id}/check", summary="Send one request with the model's settings")

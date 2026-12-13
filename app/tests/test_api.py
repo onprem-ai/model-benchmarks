@@ -141,6 +141,44 @@ async def test_context_length_from_the_endpoint_or_asked_for(client):
 
 
 @respx.mock
+async def test_update_endpoint(client, tmp_path):
+    mock_harbor()
+    await setup_model(client)
+    err, out = await call(client, "update_endpoint", endpoint="gw", name="gateway A")
+    assert not err and out["endpoint"]["name"] == "gateway A" and out["endpoint"]["base_url"] == "http://gw/v1"
+    respx.get("http://gw2/v1/models").mock(return_value=httpx.Response(200, json={"data": [{"id": "org/model-a"}]}))
+    err, out = await call(client, "update_endpoint", endpoint="gateway A", base_url="http://gw2/v1", api_key="sk-new")
+    assert not err and out["endpoint"]["base_url"] == "http://gw2/v1" and out["offered_models"][0]["id"] == "org/model-a"
+    assert "sk-new" not in json.dumps(out)
+    assert next((tmp_path / "data" / "keys").iterdir()).read_text() == "sk-new"
+    await call(client, "add_endpoint", name="other", base_url="http://gw", api_key="k")
+    err, text = await call(client, "update_endpoint", endpoint="other", name="gateway A")
+    assert err and "exists already" in text
+    # the REST route keeps the key when none is given
+    r = await client.patch(f"/api/endpoints/{out['endpoint']['endpoint_id']}", json={"name": "gw A"})
+    assert r.status_code == 200 and r.json()["endpoint"]["name"] == "gw A"
+    assert next((tmp_path / "data" / "keys").glob(f"{out['endpoint']['endpoint_id']}.key")).read_text() == "sk-new"
+
+
+@respx.mock
+async def test_update_model_keeps_result_values_once_it_has_runs(client):
+    mock_harbor()
+    await setup_model(client)
+    err, m = await call(client, "update_model", model="model-a", temperature=0.7, clear=["reasoning_effort"])
+    assert not err and m["temperature"] == 0.7 and m["reasoning_effort"] is None and m["top_p"] == 0.95
+    await call(client, "start_run", model="model-a", benchmark="ob", limit=1)
+    err, text = await call(client, "update_model", model="model-a", top_p=0.8)
+    assert err and "top_p" in text and "add_model" in text
+    err, m = await call(client, "update_model", model="model-a", name="model A", card="rtx/model-a.yaml",
+                        temperature=0.7)  # unchanged value: allowed
+    assert not err and m["name"] == "model A" and m["card"] == "rtx/model-a.yaml"
+    r = await client.patch(f"/api/models/{m['model_id']}", json={"clear": ["card"]})
+    assert r.status_code == 200 and r.json()["card"] is None
+    r = await client.delete(f"/api/models/{m['model_id']}")
+    assert r.status_code == 409 and "has runs" in r.json()["detail"]
+
+
+@respx.mock
 async def test_start_run_by_names_sends_the_job_config(client, work):
     mock_harbor()
     await setup_model(client)

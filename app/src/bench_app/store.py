@@ -121,10 +121,7 @@ class Store:
 
     async def add_endpoint(self, name: str, base_url: str, api_key: str) -> Endpoint:
         endpoint = Endpoint(endpoint_id=new_id("ep"), name=name, base_url=base_url.rstrip("/"), created_at=now())
-        key_file = self._key_file(endpoint.endpoint_id)
-        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(api_key)
+        self._write_key(endpoint.endpoint_id, api_key)
         await self._write("INSERT INTO endpoints VALUES (?, ?, ?, ?)",
                           (endpoint.endpoint_id, endpoint.name, endpoint.base_url, endpoint.created_at))
         return endpoint
@@ -138,6 +135,17 @@ class Store:
 
     async def set_base_url(self, endpoint_id: str, base_url: str) -> None:
         await self._write("UPDATE endpoints SET base_url = ? WHERE endpoint_id = ?", (base_url, endpoint_id))
+
+    async def update_endpoint(self, endpoint_id: str, *, name: str, base_url: str, api_key: str | None) -> None:
+        if api_key is not None:
+            self._write_key(endpoint_id, api_key)
+        await self._write("UPDATE endpoints SET name = ?, base_url = ? WHERE endpoint_id = ?",
+                          (name, base_url.rstrip("/"), endpoint_id))
+
+    def _write_key(self, endpoint_id: str, api_key: str) -> None:
+        fd = os.open(self._key_file(endpoint_id), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(api_key)
 
     async def remove_model(self, model_id: str) -> None:
         await self._write("DELETE FROM models WHERE model_id = ?", (model_id,))
@@ -157,6 +165,13 @@ class Store:
             (model.model_id, model.name, model.endpoint_id, model.served_model_name, model.temperature, model.top_p,
              model.reasoning_effort, model.context_tokens, model.card, model.created_at))
         return model
+
+    async def update_model(self, model: Model) -> None:
+        await self._write(
+            "UPDATE models SET name = ?, endpoint_id = ?, served_model_name = ?, temperature = ?, top_p = ?, "
+            "reasoning_effort = ?, context_tokens = ?, card = ? WHERE model_id = ?",
+            (model.name, model.endpoint_id, model.served_model_name, model.temperature, model.top_p,
+             model.reasoning_effort, model.context_tokens, model.card, model.model_id))
 
     async def models(self) -> list[Model]:
         return [Model(**r) for r in await self._rows("SELECT * FROM models ORDER BY name")]

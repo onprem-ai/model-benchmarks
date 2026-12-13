@@ -64,3 +64,6 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; vertical-align: middle; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .reward1 { color: var(--good); } .reward0 { color: var(--bad); }
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 18px; width: min(560px, 92vw); }
+dialog::backdrop { background: rgba(0,0,0,.6); }
+input:disabled { opacity: .5; }
