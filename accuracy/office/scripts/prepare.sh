@@ -5,8 +5,9 @@
 #
 # BENCHMARK is one or more of spreadsheetbench officeqa legalbench-rag officebench (default: all).
 # Writes $ACB_WORK_DIR/office/<benchmark set>/<task>/ for every task of tasks/<benchmark set>.txt:
-#   spreadsheetbench-verified150   from harbor-datasets
-#   officeqa-pro133                from harbor-datasets, changed in four settings: no internet
+#   spreadsheetbench-verified150   from harbor-datasets, with no network for the agent (its answer files
+#                                  are public on GitHub); the verifier keeps it for its apt install
+#   officeqa-pro133               from harbor-datasets, changed in four settings: no internet
 #                                  (allow_internet = false); the corpus image named below; the exact
 #                                  grade (tolerance 0.0, the dataset says 0.01); the scores at 0.0, 0.1,
 #                                  1 and 5 % recorded in details.json
@@ -65,6 +66,21 @@ copy_tasks() { # copy_tasks <harbor-datasets dir> <dataset> <task list> <output 
 
 prepare_spreadsheetbench() {
   copy_tasks "$(harbor_datasets)" spreadsheetbench-verified spreadsheetbench-verified150.txt spreadsheetbench-verified150
+  # harbor-datasets leaves the network open. An agent with internet finds the benchmark's public repository
+  # and its answer files (seen in a run). Close it for the agent; the verifier keeps it (its test.sh installs
+  # LibreOffice with apt). The model calls do not go through the task container.
+  local d
+  for d in "$office"/spreadsheetbench-verified150/*/; do
+    python3 -I -c 'import re, sys
+p = sys.argv[1]; text = open(p).read()
+if "network_mode" in text or "allow_internet" in text:
+    sys.exit(f"{p}: already has a network setting; check it by hand")
+new, n = re.subn(r"^\[agent\]\n", "[agent]\nnetwork_mode = \"no-network\"\n", text, count=1, flags=re.M)
+if n != 1:
+    sys.exit(f"{p}: no [agent] table")
+open(p, "w").write(new)' "$d/task.toml"
+  done
+  echo "spreadsheetbench-verified150: agent network_mode = no-network"
 }
 
 prepare_officeqa() {
