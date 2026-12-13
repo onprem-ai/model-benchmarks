@@ -32,6 +32,64 @@ router = APIRouter()
 
 TAIL_CHARS = 3000          # streamed text kept per call for the live view
 THROUGHPUT_WINDOW = 10.0   # seconds over which the run's output tokens per second are counted
+NOW_WINDOW = 3.0           # seconds behind "tokens per second now"
+BUCKET = 0.25              # seconds per meter bucket
+HISTORY_SEC = 600          # seconds the meter keeps
+TOKENS_PER_CHAR = 0.27     # first guess for a run, until its first finished calls give the real ratio
+
+
+class Meter:
+    """Output tokens of all runs in quarter-second buckets, for the last ten minutes. While a call streams, its
+    tokens are estimated from the text (a chunk can carry several tokens, e.g. with speculative decoding); when
+    the call ends, the endpoint's own count (usage) settles the difference."""
+
+    def __init__(self):
+        self.buckets: deque[tuple[int, dict[str, float]]] = deque()
+
+    def add(self, run_id: str, n: float, now: float | None = None) -> None:
+        if n == 0:
+            return
+        b = int((time.monotonic() if now is None else now) / BUCKET)
+        if not self.buckets or self.buckets[-1][0] != b:
+            self.buckets.append((b, {}))
+            while self.buckets and self.buckets[0][0] < b - HISTORY_SEC / BUCKET:
+                self.buckets.popleft()
+        runs = self.buckets[-1][1]
+        runs[run_id] = runs.get(run_id, 0) + n
+
+    def _sum(self, window: float, now: float | None) -> dict[str, float]:
+        """Tokens per run over the last `window` seconds of whole buckets (the bucket filling now is left out)."""
+        b = int((time.monotonic() if now is None else now) / BUCKET)
+        first, out = b - int(window / BUCKET), {}
+        for idx, runs in reversed(self.buckets):
+            if idx < first:
+                break
+            if idx < b:
+                for r, n in runs.items():
+                    out[r] = out.get(r, 0) + n
+        return out
+
+    def rate(self, window: float, run_id: str | None = None, now: float | None = None) -> float:
+        sums = self._sum(window, now)
+        total = sum(sums.values()) if run_id is None else sums.get(run_id, 0)
+        return round(max(total, 0) / window, 1)
+
+    def runs(self, window: float, now: float | None = None) -> dict[str, float]:
+        return {r: round(max(n, 0) / window, 1) for r, n in self._sum(window, now).items()}
+
+    def history(self, seconds: int, now: float | None = None) -> list[float]:
+        """Tokens in each of the last `seconds` whole seconds (= tokens per second), oldest first."""
+        now = time.monotonic() if now is None else now
+        per = int(1 / BUCKET)
+        end = int(now) * per                     # the first bucket of the second filling now
+        start = end - seconds * per
+        sums = [0.0] * seconds
+        for idx, runs in reversed(self.buckets):
+            if idx < start:
+                break
+            if idx < end:
+                sums[(idx - start) // per] += sum(runs.values())
+        return [round(max(v, 0), 1) for v in sums]
 DISCONNECT_CHECK_SEC = 2.0
 
 
@@ -61,7 +119,8 @@ class Call:
     first_token: float | None = None
     first_content: float | None = None
     ended: float | None = None
-    chunks: int = 0                 # streamed pieces (about one token each); the usage gives the exact count
+    chunks: int = 0                 # streamed pieces
+    metered: float = 0.0            # output tokens estimated from the text while streaming; the usage gives the count
     reasoning: str = ""             # tail of the reasoning text
     content: str = ""               # tail of the answer text
     reasoning_total: int = 0        # characters streamed so far (the live view sends only what is new)
@@ -83,7 +142,7 @@ class Call:
         return None if self.first_token is None else self.first_token - self.started
 
     def completion_tokens(self) -> int:
-        return int((self.usage or {}).get("completion_tokens") or self.chunks)
+        return int((self.usage or {}).get("completion_tokens") or round(self.metered))
 
     def tok_s(self, now: float | None = None) -> float | None:
         if self.first_token is None:
@@ -128,7 +187,8 @@ class Relay:
         self.targets: dict[str, Target] = {}
         self.inflight: dict[str, Call] = {}
         self.last: dict[tuple[str, str], Call] = {}           # (run, task) -> latest call
-        self.events: dict[str, deque] = {}                    # run -> (time, tokens) for throughput
+        self.meter = Meter()                                   # output tokens of all runs, for throughput
+        self.tokens_per_char: dict[str, float] = {}           # run -> learnt from its finished calls' usage
 
     async def aclose(self) -> None:
         await self.http.aclose()
@@ -260,8 +320,12 @@ class Relay:
                 call.chunks += 1
                 if call.first_token is None:
                     call.first_token = now
-                ev = self.events.setdefault(call.run_id, deque())
-                ev.append((now, 1))
+                chars = len(reasoning or "") + len(content or "") + sum(
+                    len((t.get("function") or {}).get("arguments") or "") + len((t.get("function") or {}).get("name") or "")
+                    for t in tool_calls or [])
+                est = max(chars, 1) * self.tokens_per_char.get(call.run_id, TOKENS_PER_CHAR)
+                call.metered += est
+                self.meter.add(call.run_id, est, now)
             if reasoning:
                 call.reasoning = (call.reasoning + reasoning)[-TAIL_CHARS:]
                 call.reasoning_total += len(reasoning)
@@ -363,6 +427,14 @@ class Relay:
             call.status = status
         call.error = error or call.error
         self.inflight.pop(call.call_id, None)
+        counted = (call.usage or {}).get("completion_tokens") or 0
+        if counted:
+            self.meter.add(call.run_id, counted - call.metered)  # settle the estimate with the endpoint's count
+            chars = call.reasoning_total + call.content_total
+            if chars >= 200:  # learn the run's ratio, so the next calls' live figure is closer
+                ratio = counted / chars
+                old = self.tokens_per_char.get(call.run_id)
+                self.tokens_per_char[call.run_id] = ratio if old is None else 0.8 * old + 0.2 * ratio
         try:
             await self.bench.store.add_llm_call(call.row())
         except Exception:  # the numbers are a view; a failed write must not fail the agent's call
@@ -370,13 +442,25 @@ class Relay:
 
     # ------------------------------------------------ what the views read
     def throughput(self, run_id: str) -> float:
-        ev = self.events.get(run_id)
-        if not ev:
-            return 0.0
-        cutoff = time.monotonic() - THROUGHPUT_WINDOW
-        while ev and ev[0][0] < cutoff:
-            ev.popleft()
-        return round(sum(n for _, n in ev) / THROUGHPUT_WINDOW, 1)
+        return self.meter.rate(THROUGHPUT_WINDOW, run_id)
+
+    def overall(self, history_seconds: int = 0) -> dict:
+        """All runs: tokens per second now (3 s) and smoothed (10 s), calls in flight, per run, and a history."""
+        now = time.monotonic()
+        inflight = list(self.inflight.values())
+        per_run = self.meter.runs(THROUGHPUT_WINDOW, now)
+        for c in inflight:
+            per_run.setdefault(c.run_id, 0.0)
+        hist = self.meter.history(HISTORY_SEC, now)
+        return {"tok_s": self.meter.rate(NOW_WINDOW, None, now),
+                "tok_s_10s": self.meter.rate(THROUGHPUT_WINDOW, None, now),
+                "peak_tok_s": max(hist), "tokens_last_min": sum(hist[-60:]),
+                "in_flight": len(inflight), "thinking": sum(c.phase == "thinking" for c in inflight),
+                "writing": sum(c.phase == "writing" for c in inflight),
+                "waiting": sum(c.phase == "waiting" for c in inflight),
+                "runs": {r: {"tok_s": v, "in_flight": sum(c.run_id == r for c in inflight)}
+                         for r, v in per_run.items()},
+                "history": hist[-history_seconds:] if history_seconds else []}
 
     def live(self, run_id: str) -> dict:
         """Calls in flight, output tokens per second over the last seconds, and the latest call per task."""

@@ -15,6 +15,7 @@ client of the same service.
 | `start_run` | one benchmark for one model (`limit` for a quick test) |
 | `start_index_run`, `index_run_status`, `cancel_index_run` | the whole index for a model: one benchmark after the other |
 | `llm_stats` | the run's model calls: TTFT, tokens per second, tokens; per task with `by_task` |
+| `throughput` | output tokens per second of all runs together now, per run, and a history per second |
 | `run_status` | progress, score, errors by type, ETA, a hint; `wait_seconds` returns as soon as something changes |
 | `set_concurrency`, `pause_run`, `resume_run`, `cancel_run`, `retry_errors` | control a run while it goes |
 | `list_tasks`, `task_detail`, `task_steps`, `read_task_file`, `peek_task` | a task's exception, verifier output, agent steps, files and live terminal, without a shell |
@@ -30,6 +31,9 @@ For a human:
   show their phase), and under each what the model writes now (reasoning grey, answer white) with the
   call's TTFT and tokens per second; the header shows the calls in flight and the run's tokens per second.
 - **Index runs**: "Run whole index" in a model's row runs every prepared benchmark, one after the other.
+  Give only the number of tasks at once; a second number makes it a test over the first N tasks of each.
+- **Throughput**: the output tokens per second of all runs together as a large live number (the last
+  3 seconds), a chart of the last 10 minutes, the calls in flight and the runs by tokens per second.
 
 ## How it works
 
@@ -55,6 +59,15 @@ as their API key; the endpoint's key stays in the app. A call is matched to its 
 id where the agent sends one, else by the task's instruction in the conversation's first user message;
 Aider's helper calls (commit messages) carry neither and count as not attributed. `start_run` with
 `relay=false` gives the agents the endpoint directly (then there are no call figures).
+
+Tokens per second while calls stream are estimated from the streamed text: one chunk can carry several
+tokens (speculative decoding), so chunks are not counted as tokens. Each run learns its tokens per
+character from its finished calls; when a call ends, the endpoint's own count (usage) settles the
+difference, so totals are exact and the live figure is close.
+
+Restarting the app cuts the model calls in flight. terminus-2 retries a failed call twice (after 4 and
+8 more seconds), so build first and swap quickly: `docker compose build app`, then
+`docker compose up -d --no-build --timeout 2 app`.
 
 terminus-2 calls the model from the harbor container, which reaches the app by its service name.
 mini-swe-agent and Aider call it from inside the task container, through the host: with Docker Desktop at
@@ -123,7 +136,7 @@ solutions, so an oracle run fails there.
 
 - Aider gets the model's sampling through the `extra_params` option of our Harbor fork, plus a 32768 token
   output limit (like the other agents); the command-line run (`accuracy/host/run_job.sh`) sets no limit.
-- SWE-bench publishes its task images for x86_64 only: SWE-bench polyglot does not run on an ARM host.
+- SWE-bench publishes its task images for x86_64 only: on an ARM host `start_run` refuses SWE-bench polyglot and an index run skips it with that note.
 - Result files for the catalog are not written yet: the run's figures are in the app, the task files
   in `$ACB_WORK_DIR/harbor-serve`. The writer step comes next.
 

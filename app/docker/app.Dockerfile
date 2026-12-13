@@ -22,4 +22,4 @@ RUN uv sync --frozen --no-dev --no-editable
 COPY --from=xterm /x/vendor /opt/app/.venv/lib/python3.13/site-packages/bench_app/static/vendor/xterm
 ENV PATH=/opt/app/.venv/bin:$PATH
 EXPOSE 8400
-ENTRYPOINT ["sh", "-c", "HARBOR_API_KEY=\"$(cat /run/bench/harbor-api-key)\" exec uvicorn --factory bench_app.main:create_app --host 0.0.0.0 --port 8400"]
+ENTRYPOINT ["sh", "-c", "HARBOR_API_KEY=\"$(cat /run/bench/harbor-api-key)\" exec uvicorn --factory bench_app.main:create_app --host 0.0.0.0 --port 8400 --timeout-graceful-shutdown 2"]

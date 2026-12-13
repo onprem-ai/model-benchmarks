@@ -25,12 +25,13 @@ class Benchmark(BaseModel):
     task_list: str | None = Field(default=None, description="task ids, relative to the repo's accuracy/; none: every task in task_dir")
     agent: AgentKind
     note: str | None = Field(default=None, description="a known limitation of running it here")
+    needs_arch: str | None = Field(default=None, description="the docker host architecture its task images exist for")
 
 
 BENCHMARKS: list[Benchmark] = [
     Benchmark(id="terminal-bench-subset40/2.0", key="tb", suite="coding", title="Terminal-Bench 2.0 (40)",
               task_dir="datasets/terminal-bench", task_list="tasks/terminal-bench-subset40.txt", agent="terminus-2"),
-    Benchmark(id="swe-bench-polyglot60/1.0", key="swep", suite="coding", title="SWE-bench polyglot (60)",
+    Benchmark(id="swe-bench-polyglot60/1.0", key="swep", suite="coding", title="SWE-bench polyglot (60)", needs_arch="x86_64",
               task_dir="datasets/swe-polyglot60", task_list="tasks/swe-bench-polyglot60-ids.txt", agent="mini-swe-agent"),
     Benchmark(id="aider-polyglot/1.0", key="aider", suite="coding", title="Aider Polyglot (225)",
               task_dir="datasets/aider-polyglot", agent="aider",

@@ -2,11 +2,11 @@
 (tools.py), which offer more: waiting for changes, task files and steps, the live terminal, model checks."""
 from typing import Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
 
 from bench_app.benchmarks import AgentKind
-from bench_app.service import (Bench, BenchmarkInfo, EndpointAdded, IndexRow, ModelCheck, OfferedModel, RunDetail,
+from bench_app.service import (Bench, BenchmarkInfo, EndpointAdded, IndexRow, Throughput, ModelCheck, OfferedModel, RunDetail,
                                IndexRunStatus, LlmStats, RunStatus, TaskDetail, TaskSteps)
 from bench_app.store import Endpoint, Model, Run
 
@@ -191,6 +191,11 @@ async def task_steps(run_id: str, task: str, request: Request, last: int = 5) ->
 @router.get("/index", summary="Every model against every benchmark")
 async def index(request: Request) -> list[IndexRow]:
     return await bench(request).index()
+
+
+@router.get("/throughput", summary="Output tokens per second of all runs now")
+async def throughput(request: Request, history_seconds: int = Query(0, ge=0, le=600)) -> Throughput:
+    return await bench(request).throughput(history_seconds=history_seconds)
 
 
 @router.get("/runs/{run_id}/llm", summary="The run's model calls: TTFT, tokens per second, tokens")

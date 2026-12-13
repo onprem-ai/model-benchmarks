@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-from bench_app.service import (Bench, BenchmarkInfo, EndpointAdded, FileContent, ModelCheck, OfferedModel, Overview,
+from bench_app.service import (Bench, BenchmarkInfo, EndpointAdded, FileContent, Throughput, ModelCheck, OfferedModel, Overview,
                                IndexRunStatus, LlmStats, RunStatus, TaskDetail, TaskPeek, TaskRow, TaskSteps)
 from bench_app.store import Endpoint, Model, Run
 
@@ -196,6 +196,16 @@ def build_tools(bench: "callable") -> FastMCP:
         """Stops an index run: no further benchmark starts, and the run going now is cancelled (its finished tasks
         stay)."""
         return await bench().cancel_index_run(index_run)
+
+    @mcp.tool()
+    async def throughput(
+        history_seconds: Annotated[int, Field(ge=0, le=600, description="also tokens per second for each of the last N seconds; 0: none")] = 0,
+        wait_seconds: Annotated[float, Field(ge=0, le=300, description="wait up to this long until tokens start or stop flowing; 0: answer at once")] = 0,
+    ) -> Throughput:
+        """Output tokens per second of all runs together, now (3 s) and steadier (10 s), the peak of the last 10
+        minutes, calls in flight (waiting, thinking, writing) and the busiest runs. Measured by the relay as the
+        tokens stream; a finished call's own token count settles the estimate. One run's figures: llm_stats."""
+        return await bench().throughput(history_seconds=history_seconds, wait_seconds=wait_seconds)
 
     @mcp.tool()
     async def llm_stats(

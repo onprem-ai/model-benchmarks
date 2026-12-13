@@ -50,6 +50,7 @@ services:
       context: .
       dockerfile: docker/app.Dockerfile
     image: bench-app:local
+    stop_grace_period: 5s  # open model streams and live views would hold a restart; their agents retry
     depends_on:
       harbor: {condition: service_healthy}
     environment:

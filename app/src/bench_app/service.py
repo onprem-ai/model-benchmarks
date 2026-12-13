@@ -150,6 +150,28 @@ class LlmBrief(BaseModel):
     errors: int
 
 
+class RunThroughput(BaseModel):
+    run_id: str
+    model: str | None
+    benchmark: str | None
+    tok_s: float = Field(description="output tokens per second over the last 10 s")
+    in_flight: int
+
+
+class Throughput(BaseModel):
+    tok_s: float = Field(description="output tokens per second of all runs together, over the last 3 s")
+    tok_s_10s: float = Field(description="the same over the last 10 s (steadier)")
+    peak_tok_s: float = Field(description="the highest second of the last 10 minutes")
+    tokens_last_min: int = Field(description="output tokens in the last 60 s")
+    in_flight: int = Field(description="model calls going now")
+    thinking: int = Field(description="calls in flight in their reasoning")
+    writing: int = Field(description="calls in flight writing their answer or a tool call")
+    waiting: int = Field(description="calls in flight without a first token yet (queued or in prefill)")
+    runs: list[RunThroughput] = Field(description="runs with tokens in the last 10 s or calls in flight, busiest first")
+    history: list[float] = Field(description="tokens per second, one value per second, oldest first (history_seconds)")
+    changed: bool | None = Field(default=None, description="with wait_seconds: whether tokens started or stopped flowing")
+
+
 class RunningTask(BaseModel):
     task: str
     phase: str | None
@@ -320,6 +342,7 @@ class Bench:
     def __init__(self, settings: Settings, store: Store, harbor: Harbor):
         self.settings, self.store, self.harbor = settings, store, harbor
         self.relay = None  # the model relay (relay.Relay), set by the app at startup
+        self._arch: str | None = None  # the docker host's architecture, asked once
 
     @property
     def harbor_files(self) -> Path:
@@ -630,6 +653,20 @@ class Bench:
         rows = [self._row(attempts[0], len(attempts)) for _, attempts in sorted(self._latest_attempts(rollouts).items())]
         return await self._store_figures(run, job, rows), job, rows
 
+    async def docker_arch(self) -> str | None:
+        """The docker host's architecture (x86_64, aarch64), from docker info; none if docker does not answer."""
+        if self._arch is None:
+            try:
+                proc = await asyncio.create_subprocess_exec("docker", "info", "--format", "{{.Architecture}}",
+                                                            stdout=asyncio.subprocess.PIPE,
+                                                            stderr=asyncio.subprocess.DEVNULL)
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=20)
+                arch = out.decode().strip()
+                self._arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch) or None
+            except (OSError, TimeoutError):
+                return None
+        return self._arch
+
     async def start_run(self, *, model: str, benchmark: str, concurrency: int = 12, tasks: list[str] | None = None,
                         limit: int | None = None, agent: AgentKind | None = None, relay: bool = True,
                         index_run_id: str | None = None) -> RunStatus:
@@ -637,6 +674,9 @@ class Bench:
         b = self.benchmark_ref(benchmark)
         if not 1 <= concurrency <= 256:
             raise BenchError(400, "concurrency must be 1 to 256")
+        if b.needs_arch and (arch := await self.docker_arch()) and arch != b.needs_arch:
+            raise BenchError(409, f"{b.title} publishes its task images for {b.needs_arch} only; this docker host is "
+                                  f"{arch}. Run it on an {b.needs_arch} host.")
         try:
             names = task_names(b, self.settings)
         except TaskSetMissing as exc:
@@ -772,6 +812,33 @@ class Bench:
                     reasoning_tokens=sum(r["reasoning_tokens"] or 0 for r in rows),
                     cached_tokens=sum(r["cached_tokens"] or 0 for r in rows),
                     length_stops=sum(1 for r in rows if r["finish_reason"] == "length"))
+
+    async def throughput(self, history_seconds: int = 0, wait_seconds: float = 0) -> Throughput:
+        """Output tokens per second of all runs now, from the relay. wait_seconds: return as soon as tokens start
+        or stop flowing (or the wait ends)."""
+        empty = {"tok_s": 0.0, "tok_s_10s": 0.0, "peak_tok_s": 0, "tokens_last_min": 0, "in_flight": 0,
+                 "thinking": 0, "writing": 0, "waiting": 0, "runs": {}, "history": []}
+        get = (lambda: self.relay.overall(history_seconds)) if self.relay else (lambda: empty)
+        now = get()
+        changed = None
+        if wait_seconds > 0:
+            flowing = now["tok_s"] > 0
+            deadline = time.monotonic() + min(wait_seconds, MAX_WAIT_SEC)
+            changed = False
+            while time.monotonic() < deadline:
+                await asyncio.sleep(min(1.0, max(0.1, deadline - time.monotonic())))
+                now = get()
+                if (now["tok_s"] > 0) != flowing:
+                    changed = True
+                    break
+        runs = []
+        for run_id, r in now["runs"].items():
+            run = await self.store.run(run_id)
+            model = await self.store.model(run.model_id) if run else None
+            runs.append(RunThroughput(run_id=run_id, model=model.name if model else None,
+                                      benchmark=run.benchmark_key if run else None, **r))
+        runs.sort(key=lambda r: (-r.tok_s, -r.in_flight))
+        return Throughput(**{**now, "runs": runs}, changed=changed)
 
     async def llm_stats(self, ref: str, by_task: bool = False, task: str | None = None) -> LlmStats:
         run = await self.run_ref(ref)

@@ -4,7 +4,24 @@ import json
 import httpx
 import respx
 
+from bench_app.relay import Meter
 from test_api import HARBOR, JOB, call, client, job, mock_harbor, setup_model, work  # noqa: F401 (fixtures)
+
+
+def test_meter_counts_tokens_per_second_over_all_runs():
+    m, t0 = Meter(), 1000.0
+    for i in range(40):                      # 2 s of run a at 20 tokens/s ...
+        m.add("a", 1, t0 + i * 0.05)
+    for i in range(60):                      # ... while run b writes 30 tokens/s
+        m.add("b", 1, t0 + i * 0.0333)
+    m.add("b", 6, t0 + 1.99)                 # a call ends: the endpoint counted 6 more than the chunks
+    now = t0 + 3.0
+    assert m.rate(3.0, None, now) == round((40 + 66) / 3, 1)
+    assert m.rate(3.0, "a", now) == round(40 / 3, 1)
+    assert m.runs(3.0, now) == {"a": round(40 / 3, 1), "b": 22.0}
+    assert m.history(3, now) == [51, 55, 0]  # second 1000 (20 + 31), second 1001 (20 + 29 + the 6), second 1002
+    m.add("a", 5, now)                       # the quarter second filling now is not counted yet
+    assert m.rate(3.0, None, now) == round(106 / 3, 1)
 
 SSE = "".join(f"data: {json.dumps(c)}\n\n" for c in [
     {"id": "c1", "model": "org/model-a", "created": 1, "choices": [{"index": 0, "delta": {"role": "assistant"}}]},
@@ -144,3 +161,26 @@ async def test_index_run_runs_the_prepared_benchmarks_one_after_the_other(client
     assert status["state"] == "finished" and status["items"][0]["state"] == "finished" and status["done"] == 1
     _, overview = await call(client, "overview")
     assert overview["active_index_runs"] == []
+
+
+@respx.mock
+async def test_throughput_reports_all_runs_and_a_history(client):
+    run_id, token, _ = await start(client)
+    upstream()
+    r = await client.post(f"/relay/{run_id}/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]},
+                          headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200
+    err, t = await call(client, "throughput", history_seconds=30)
+    assert not err, t
+    assert len(t["history"]) == 30 and t["in_flight"] == 0 and t["tok_s"] >= 0
+    meter = client.app_bench.relay.meter
+    assert round(sum(sum(runs.values()) for _, runs in meter.buckets), 6) == 5  # estimated from the text, settled to usage
+
+
+@respx.mock
+async def test_a_benchmark_for_another_architecture_is_refused(client):
+    mock_harbor()
+    await setup_model(client)
+    client.app_bench._arch = "aarch64"
+    err, text = await call(client, "start_run", model="model-a", benchmark="swep", limit=1)
+    assert err and "x86_64 only" in text and "aarch64" in text

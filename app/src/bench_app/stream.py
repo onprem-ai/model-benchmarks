@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -181,5 +182,32 @@ async def live(ws: WebSocket, run_id: str):
                     await ws.send_text(json.dumps({"type": "error", "message": message}))
                 last_error = message
                 await asyncio.sleep(3)
+    except WebSocketDisconnect:
+        return
+
+
+THROUGHPUT_TICK_SEC = 0.25
+
+
+@router.websocket("/api/throughput/live")
+async def throughput_live(ws: WebSocket):
+    """All runs' output tokens per second, four times a second. The first message carries ten minutes of history
+    (one value per second); later ones carry `second`, the value of the second that has just closed."""
+    bench = ws.app.state.bench
+    await ws.accept()
+    last_second = None
+    try:
+        while True:
+            first = last_second is None
+            t = await bench.throughput(history_seconds=600 if first else 1)
+            message = {"type": "throughput", **t.model_dump(exclude={"history", "changed"})}
+            second = int(time.monotonic())
+            if first:
+                message["history"] = t.history
+            elif second != last_second:
+                message["second"] = t.history[-1]
+            last_second = second
+            await ws.send_text(json.dumps(message))
+            await asyncio.sleep(THROUGHPUT_TICK_SEC)
     except WebSocketDisconnect:
         return

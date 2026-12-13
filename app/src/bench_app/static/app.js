@@ -4,6 +4,7 @@
 
 const view = document.getElementById("view");
 let timer = null;
+let throughputSocket = null;
 let benchmarks = [];
 
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -141,6 +142,97 @@ async function startIndexRun(modelId, name) {
     await api("/api/index-runs", { method: "POST", body: { model_id: modelId, concurrency: conc, limit: lim >= 1 ? lim : null } });
     toast("Index run started."); route();
   } catch (error) { toast(error.message, true); }
+}
+
+// ------------------------------------------------------------------ throughput
+function showThroughput() {
+  setNav("throughput");
+  view.innerHTML = `<h1>Throughput</h1>
+    <p class="sub">Output tokens per second of all runs together, measured by the relay as the tokens stream.
+      The large number: the last 3 seconds; the chart: one point per second, the last 10 minutes.</p>
+    <div class="tp-hero"><div><div class="tp-big idle" id="tp-now">0</div><div class="tp-unit">tokens / second now</div></div>
+      <div class="tp-side">
+        <div><b id="tp-10s">0</b><span>tok/s, last 10 s</span></div>
+        <div><b id="tp-peak">0</b><span>peak second, 10 min</span></div>
+        <div><b id="tp-min">0</b><span>tokens, last minute</span></div>
+        <div><b id="tp-flight">0</b><span id="tp-phases">calls in flight</span></div>
+      </div></div>
+    <canvas class="tp-chart" id="tp-chart"></canvas>
+    <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
+    <p class="muted" id="tp-state" style="font-size:12px"></p>`;
+  const el = (id) => document.getElementById(id);
+  const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
+  let history = [], shown = 0, target = 0, raf = null;
+  const ease = () => {  // the big number glides to the latest value instead of jumping
+    shown += (target - shown) * 0.25;
+    if (Math.abs(target - shown) < 0.5) shown = target;
+    el("tp-now").textContent = fmt(shown);
+    el("tp-now").classList.toggle("idle", target === 0);
+    raf = shown === target ? null : requestAnimationFrame(ease);
+  };
+  const draw = () => {
+    const c = el("tp-chart");
+    if (!c) return;
+    const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+    c.width = w * dpr; c.height = h * dpr;
+    const g = c.getContext("2d");
+    g.scale(dpr, dpr);
+    const css = getComputedStyle(document.documentElement);
+    const n = 600, max = Math.max(10, ...history) * 1.15, pad = 28;
+    const x = (i) => pad + (i / (n - 1)) * (w - pad - 8), y = (v) => h - 18 - (v / max) * (h - 30);
+    g.strokeStyle = css.getPropertyValue("--line"); g.fillStyle = css.getPropertyValue("--muted");
+    g.font = "11px " + css.getPropertyValue("--mono"); g.lineWidth = 1;
+    for (const f of [0.25, 0.5, 0.75, 1]) {
+      const v = (max / 1.15) * f;
+      g.beginPath(); g.moveTo(pad, y(v)); g.lineTo(w - 8, y(v)); g.stroke();
+      g.fillText(fmt(v), 4, y(v) - 3);
+    }
+    for (const [label, i] of [["-10 min", 0], ["-5 min", 300], ["now", n - 1]])
+      g.fillText(label, Math.min(x(i), w - 30), h - 4);
+    const pts = history.slice(-n), off = n - pts.length;
+    if (!pts.length) return;
+    const accent = css.getPropertyValue("--accent").trim();
+    const grad = g.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, accent + "66"); grad.addColorStop(1, accent + "05");
+    g.beginPath(); g.moveTo(x(off), y(0));
+    pts.forEach((v, i) => g.lineTo(x(off + i), y(v)));
+    g.lineTo(x(n - 1), y(0)); g.closePath(); g.fillStyle = grad; g.fill();
+    g.beginPath(); pts.forEach((v, i) => (i ? g.lineTo : g.moveTo).call(g, x(off + i), y(v)));
+    g.strokeStyle = accent; g.lineWidth = 1.5; g.stroke();
+  };
+  const runs = (list) => {
+    if (!list.length) { el("tp-runs").innerHTML = '<p class="muted" style="padding:12px">No model calls right now.</p>'; return; }
+    const top = Math.max(1, ...list.map((r) => r.tok_s));
+    el("tp-runs").innerHTML = `<table><thead><tr><th>Run</th><th>Model</th><th>Benchmark</th><th>Calls in flight</th><th>tok/s (10 s)</th><th></th></tr></thead><tbody>` +
+      list.map((r) => `<tr><td class="mono"><a href="#/run/${esc(r.run_id)}">${esc(r.run_id)}</a></td><td>${esc(r.model ?? "")}</td>
+        <td>${esc(r.benchmark ?? "")}</td><td>${r.in_flight}</td><td class="mono">${fmt(r.tok_s)}</td>
+        <td style="width:30%"><div class="tp-bar"><i style="width:${(100 * r.tok_s) / top}%"></i></div></td></tr>`).join("") +
+      "</tbody></table>";
+  };
+  const connect = () => {
+    const ws = (throughputSocket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/throughput/live`));
+    ws.onopen = () => { el("tp-state").textContent = "live"; };
+    ws.onmessage = (event) => {
+      const m = JSON.parse(event.data);
+      if (m.history) history = m.history;
+      if (m.second !== undefined) { history.push(m.second); if (history.length > 600) history.shift(); }
+      target = m.tok_s;
+      if (!raf) raf = requestAnimationFrame(ease);
+      el("tp-10s").textContent = fmt(m.tok_s_10s);
+      el("tp-peak").textContent = fmt(m.peak_tok_s);
+      el("tp-min").textContent = fmt(m.tokens_last_min);
+      el("tp-flight").textContent = m.in_flight;
+      el("tp-phases").textContent = `calls in flight: ${m.waiting} waiting, ${m.thinking} thinking, ${m.writing} writing`;
+      if (m.history || m.second !== undefined) { draw(); runs(m.runs); }
+    };
+    ws.onclose = () => {  // the app restarted or the network dropped: try again
+      if (throughputSocket !== ws) return;
+      el("tp-state").textContent = "connection lost, reconnecting...";
+      setTimeout(() => { if (throughputSocket === ws) connect(); }, 2000);
+    };
+  };
+  connect();
+  window.addEventListener("resize", draw);
 }
 
 // ------------------------------------------------------------------ runs
@@ -405,6 +497,7 @@ function editModel(m, endpoints, nRuns) {
 // ------------------------------------------------------------------ router
 async function route() {
   clearTimeout(timer);
+  if (throughputSocket) { throughputSocket.onclose = null; throughputSocket.close(); throughputSocket = null; }
   const hash = location.hash || "#/";
   const first = !view.dataset.loaded;
   if (first) loading();
@@ -412,6 +505,7 @@ async function route() {
     if (!benchmarks.length) benchmarks = await api("/api/benchmarks");
     if (hash.startsWith("#/run/")) await showRun(decodeURIComponent(hash.slice(6)));
     else if (hash === "#/runs") await showRuns();
+    else if (hash === "#/throughput") showThroughput();
     else if (hash === "#/setup") await showSetup();
     else await showIndex();
     view.dataset.loaded = "1";
