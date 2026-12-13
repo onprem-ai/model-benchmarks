@@ -36,7 +36,8 @@ mkdir -p "$office"
 wanted=${*:-spreadsheetbench officeqa legalbench-rag officebench}
 
 # tree_tag <dir>: the first 12 hex of the sha256 over every file's sha256 and path below <dir>
-tree_tag() { (cd "$1" && find . -type f | LC_ALL=C sort | xargs -I{} shasum -a 256 {} | shasum -a 256 | cut -c1-12); }
+# (null-separated: corpus file names hold quotes, '#' and trailing blanks)
+tree_tag() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-12); }
 
 harbor_datasets() {
   local src="$office/.harbor-datasets"
