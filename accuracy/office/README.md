@@ -37,7 +37,7 @@ the same lists again:
 
 ```sh
 ACB_WORK_DIR=~/agentic-benchmarks-work HF_TOKEN_FILE=~/.config/huggingface/token \
-  accuracy/agentic/office/scripts/prepare.sh            # or name some: officebench legalbench-rag
+  accuracy/office/scripts/prepare.sh            # or name some: officebench legalbench-rag
 ```
 
 Everything comes from the pins of `pins.env`; nothing is pushed anywhere:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # prepare.sh: the office task sets and their images on a harness host, everything pinned (pins.env).
 #
-#   ACB_WORK_DIR=~/agentic-benchmarks-work accuracy/agentic/office/scripts/prepare.sh [BENCHMARK ...]
+#   ACB_WORK_DIR=~/agentic-benchmarks-work accuracy/office/scripts/prepare.sh [BENCHMARK ...]
 #
 # BENCHMARK is one or more of spreadsheetbench officeqa legalbench-rag officebench (default: all).
 # Writes $ACB_WORK_DIR/office/<benchmark set>/<task>/ for every task of tasks/<benchmark set>.txt:
