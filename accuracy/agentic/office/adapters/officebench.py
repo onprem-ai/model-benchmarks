@@ -8,6 +8,7 @@ OFFICEBENCH_DIR is a checkout of zlwang-cs/OfficeBench at the commit of pins.env
 
 select: 100 of the 300 subtasks, grouped by the number of apps (1, 2, 3), each group ordered by
 sha256("officebench100/1.0.0:<task id>"), taken in turn: the rule of the other office benchmarks.
+A subtask whose checks its untouched testbed already passes is never selected (UNTOUCHED_PASSES).
 generate: one Harbor task directory per listed task. The environment is BASE_IMAGE (images/officebench/)
 with the task's testbed at /testbed; the instruction carries OfficeBench's own context (date, time,
 user, files in /testbed/data) and the app tools as commands; the grader runs the benchmark's own checks.
@@ -26,12 +27,22 @@ COUNT = 100
 TOOL_APPS = ("word_app", "excel_app", "pdf_app", "ocr_app", "email_app", "calendar_app")
 HERE = Path(__file__).resolve().parent
 
+# The subtasks whose checks pass on the untouched testbed (`harbor run -a nop` on all 300, 2026-12-13):
+# they would score an agent that does nothing. Each is replaced by the next subtask of its group.
+UNTOUCHED_PASSES = {
+    "1-2_1": "both calendars already hold an event with 'dinner'",
+    "2-16_0": "Alice's calendar already holds the three names the check looks for",
+    "2-25_0": "the only check is that the input .docx exists",
+}
+
 def all_ids(ob: Path) -> list:
     return sorted(f"{p.parent.parent.name}/{p.stem}" for p in ob.glob("tasks/*/subtasks/*.json"))
 
 def select(ob: Path) -> list:
     groups = {}
     for t in all_ids(ob):
+        if t.replace("/", "_") in UNTOUCHED_PASSES:
+            continue
         groups.setdefault(t[0], []).append(t)
     queues = [sorted(v, key=lambda t: hashlib.sha256(f"{BENCHMARK_ID}:{t}".encode()).hexdigest())
               for _, v in sorted(groups.items())]

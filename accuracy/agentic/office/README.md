@@ -29,7 +29,8 @@ the same lists again:
   ordered by `sha256("legalbench-rag100/1.0.0:<task id>")`, 25 each, taken in turn. A task id is
   `<corpus>-<index of the test in benchmarks/<corpus>.json>`.
 - OfficeBench (`adapters/officebench.py select`): per number of apps ordered by
-  `sha256("officebench100/1.0.0:<task id>")`, taken in turn until 100. A task id is
+  `sha256("officebench100/1.0.0:<task id>")`, taken in turn until 100, skipping the 3 subtasks that
+  pass untouched (Check without reference solutions). A task id is
   `<task>/<subtask>` (`2-5/0`); its Harbor directory is `2-5_0`.
 
 ## Prepare a harness host
@@ -86,7 +87,9 @@ every check of the subtask against `/testbed`: all checks pass or the task score
 ## Check without reference solutions
 
 OfficeBench publishes no solutions, so `-a oracle` cannot prove its tasks solvable. Three checks
-replace it: every task builds and scores 0 untouched (`-a nop`, 100 of 100 on 2026-12-13); a task
+replace it: every task builds and scores 0 untouched (`-a nop` on all 300 on 2026-12-13: 297 scored 0,
+3 passed untouched because their checks are already true of the starting files, and the selection skips
+those, `UNTOUCHED_PASSES` in the adapter, so the 100 all score 0); a task
 solved by hand with the benchmark's own tool scores 1 (`1-1_3`: `calendar_create_event.py` for Bob,
 then the grader passes); and the first model run is read for tasks that fail for every profile, which
 point at a broken task rather than a weak model.
