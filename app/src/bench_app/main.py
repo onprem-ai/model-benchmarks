@@ -77,6 +77,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.mount("/mcp", mcp.streamable_http_app())
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
+    @app.middleware("http")
+    async def revalidate_pages(request, call_next):
+        """The dashboard's files change with the app: the browser asks each time (a 304 if unchanged), so it
+        never runs an old script against a new API."""
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/", include_in_schema=False)
     async def dashboard() -> FileResponse:
         return FileResponse(STATIC / "index.html")
