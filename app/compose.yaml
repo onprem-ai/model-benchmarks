@@ -59,13 +59,18 @@ services:
       BENCH_DATA_DIR: /data
       BENCH_HARBOR_DATA_DIR: ${ACB_WORK_DIR}/harbor-serve
       BENCH_VIEWER_URL: ${BENCH_VIEWER_URL:-}
+      # The model relay as the agents reach it (see README, "Model relay"): from the harbor container by service
+      # name; from task containers through the host (Docker Desktop: host.docker.internal; Linux: the bridge
+      # address with BENCH_BIND set to it, e.g. BENCH_BIND=172.17.0.1 BENCH_RELAY_URL_TASKS=http://172.17.0.1:8400).
+      BENCH_RELAY_URL_HARBOR: http://app:8400
+      BENCH_RELAY_URL_TASKS: ${BENCH_RELAY_URL_TASKS:-http://host.docker.internal:${BENCH_PORT:-8400}}
     volumes:
       - *work
       - ..:/repo:ro
       - bench-app-state:/data
       - bench-secrets:/run/bench:ro
       - /var/run/docker.sock:/var/run/docker.sock
-    ports: ["127.0.0.1:${BENCH_PORT:-8400}:8400"]
+    ports: ["${BENCH_BIND:-127.0.0.1}:${BENCH_PORT:-8400}:8400"]
     restart: unless-stopped
 
 volumes:

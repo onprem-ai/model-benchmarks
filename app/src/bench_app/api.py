@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from bench_app.benchmarks import AgentKind
 from bench_app.service import (Bench, BenchmarkInfo, EndpointAdded, IndexRow, ModelCheck, OfferedModel, RunDetail,
-                               RunStatus, TaskDetail, TaskSteps)
+                               IndexRunStatus, LlmStats, RunStatus, TaskDetail, TaskSteps)
 from bench_app.store import Endpoint, Model, Run
 
 router = APIRouter(prefix="/api")
@@ -191,3 +191,32 @@ async def task_steps(run_id: str, task: str, request: Request, last: int = 5) ->
 @router.get("/index", summary="Every model against every benchmark")
 async def index(request: Request) -> list[IndexRow]:
     return await bench(request).index()
+
+
+@router.get("/runs/{run_id}/llm", summary="The run's model calls: TTFT, tokens per second, tokens")
+async def llm_stats(run_id: str, request: Request, by_task: bool = False) -> LlmStats:
+    return await bench(request).llm_stats(run_id, by_task=by_task)
+
+
+class IndexRunCreate(BaseModel):
+    model_id: str
+    benchmarks: list[str] | None = Field(default=None, description="default: every prepared benchmark")
+    concurrency: int = Field(default=4, ge=1, le=256)
+    limit: int | None = Field(default=None, gt=0)
+
+
+@router.post("/index-runs", summary="Run every benchmark for a model, one after the other", status_code=201)
+async def start_index_run(body: IndexRunCreate, request: Request) -> IndexRunStatus:
+    return await bench(request).start_index_run(model=body.model_id, benchmarks=body.benchmarks,
+                                                concurrency=body.concurrency, limit=body.limit)
+
+
+@router.get("/index-runs", summary="The index runs, newest first")
+async def list_index_runs(request: Request) -> list[IndexRunStatus]:
+    b = bench(request)
+    return [await b.index_run_status(ir.index_run_id) for ir in await b.store.index_runs()]
+
+
+@router.post("/index-runs/{index_run_id}/cancel", summary="Stop an index run")
+async def cancel_index_run(index_run_id: str, request: Request) -> IndexRunStatus:
+    return await bench(request).cancel_index_run(index_run_id)

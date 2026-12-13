@@ -43,7 +43,7 @@ function setNav(name) {
 // ------------------------------------------------------------------ index
 async function showIndex() {
   setNav("index");
-  const [rows] = await Promise.all([api("/api/index")]);
+  const [rows, indexRuns] = await Promise.all([api("/api/index"), api("/api/index-runs")]);
   const coding = benchmarks.filter((b) => b.suite === "coding");
   const office = benchmarks.filter((b) => b.suite === "office");
   const head = (list, label) => `<th colspan="${list.length}" style="text-align:center">${label}</th>`;
@@ -60,7 +60,8 @@ async function showIndex() {
     </thead><tbody>`;
   let anyActive = false;
   for (const row of rows) {
-    html += `<tr><td><b>${esc(row.model.name)}</b><div class="muted mono">${esc(row.model.served_model_name)}</div></td>`;
+    html += `<tr><td><b>${esc(row.model.name)}</b><div class="muted mono">${esc(row.model.served_model_name)}</div>
+      <button class="small" data-index="${esc(row.model.model_id)}" data-name="${esc(row.model.name)}" title="every prepared benchmark, one after the other">Run whole index</button></td>`;
     for (const b of [...coding, ...office]) {
       const cell = row.cells.find((c) => c.benchmark_key === b.key);
       const run = cell && cell.run;
@@ -83,10 +84,32 @@ async function showIndex() {
     html += `<td class="cell"><div class="score">${row.complete}/${benchmarks.length}</div></td></tr>`;
   }
   html += `</tbody></table></div>`;
+  const shown = indexRuns.filter((x) => x.state === "running").concat(indexRuns.filter((x) => x.state !== "running").slice(0, 3));
+  if (shown.length) {
+    html += `<h2>Index runs</h2><div class="panel"><table><thead><tr><th>Model</th><th>State</th><th>Benchmarks</th><th></th></tr></thead><tbody>`;
+    for (const x of shown) {
+      anyActive ||= x.state === "running";
+      const items = x.items.map((i) => {
+        const label = `${esc(i.benchmark)} ${i.state === "skipped" ? "skipped" : i.score !== null && i.score !== undefined ? pct(i.score) : esc(i.state)}`;
+        const body = `<span class="state ${esc(i.state === "pending" ? "" : i.state === "skipped" ? "error" : i.state)}" title="${esc(i.note || i.title)}">${label}</span>`;
+        return i.run_id ? `<a href="#/run/${esc(i.run_id)}">${body}</a>` : body;
+      }).join(" ");
+      html += `<tr><td>${esc(x.model)}${x.task_limit ? ` <span class="muted">(first ${x.task_limit} tasks each)</span>` : ""}</td>
+        <td><span class="state ${esc(x.state)}">${esc(x.state)}</span> ${x.done}/${x.items.length}</td><td>${items}</td>
+        <td>${x.state === "running" ? `<button class="small danger" data-cancel-index="${esc(x.index_run_id)}">Cancel</button>` : ""}</td></tr>`;
+    }
+    html += `</tbody></table></div>`;
+  }
   const notes = benchmarks.filter((b) => b.note);
   if (notes.length) html += notes.map((b) => `<div class="note"><b>${esc(b.title)}:</b> ${esc(b.note)}</div>`).join("");
   view.innerHTML = html;
   view.querySelectorAll("[data-start]").forEach((button) => button.addEventListener("click", () => startRun(button.dataset.start, button.dataset.bench)));
+  view.querySelectorAll("[data-index]").forEach((button) => button.addEventListener("click", () => startIndexRun(button.dataset.index, button.dataset.name)));
+  view.querySelectorAll("[data-cancel-index]").forEach((button) => button.addEventListener("click", async () => {
+    if (!confirm("Stop the index run? The benchmark running now is cancelled, the rest does not start.")) return;
+    try { await api(`/api/index-runs/${button.dataset.cancelIndex}/cancel`, { method: "POST" }); toast("Index run stopped."); route(); }
+    catch (error) { toast(error.message, true); }
+  }));
   if (anyActive) timer = setTimeout(route, 4000);
 }
 
@@ -99,6 +122,19 @@ async function startRun(modelId, benchKey) {
   try {
     const run = await api("/api/runs", { method: "POST", body: { model_id: modelId, benchmark_key: benchKey, concurrency } });
     location.hash = `#/run/${run.run_id}`;
+  } catch (error) { toast(error.message, true); }
+}
+
+async function startIndexRun(modelId, name) {
+  const ready = benchmarks.filter((b) => b.prepared).map((b) => b.key);
+  const answer = prompt(`Run the whole index for ${name}: ${ready.join(", ")}, one after the other.\n` +
+    "Tasks at once (each run). Add a second number to run only the first N tasks of each (a test), e.g. \"4 3\":", "4");
+  if (answer === null) return;
+  const [conc, lim] = answer.trim().split(/\s+/).map((v) => parseInt(v, 10));
+  if (!(conc >= 1)) { toast("Tasks at once must be 1 or more.", true); return; }
+  try {
+    await api("/api/index-runs", { method: "POST", body: { model_id: modelId, concurrency: conc, limit: lim >= 1 ? lim : null } });
+    toast("Index run started."); route();
   } catch (error) { toast(error.message, true); }
 }
 
@@ -121,7 +157,8 @@ async function showRuns() {
 
 async function showRun(runId) {
   setNav("runs");
-  const [d, config] = await Promise.all([api(`/api/runs/${encodeURIComponent(runId)}`), api("/api/config")]);
+  const [d, config, llm] = await Promise.all([api(`/api/runs/${encodeURIComponent(runId)}`), api("/api/config"),
+    api(`/api/runs/${encodeURIComponent(runId)}/llm?by_task=true`).catch(() => null)]);
   const r = d.run;
   const active = ACTIVE.has(r.state);
   const c = d.counts || {};
@@ -148,6 +185,29 @@ async function showRun(runId) {
       <button data-act="resume" ${r.state === "paused" ? "" : "disabled"}>Resume</button>
       <button data-act="retry-errors" ${r.n_errors && !active ? "" : "disabled"} title="start the tasks that ended in an error again">Retry errors</button>
       <button data-act="cancel" class="danger" ${active ? "" : "disabled"}>Cancel</button></div></div>`;
+  if (llm && llm.relay) {
+    const num = (v, unit = "") => (v === null || v === undefined ? "–" : `${v}${unit}`);
+    const k = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n));
+    html += `<h2>Model calls</h2><div class="kpis">
+      <div class="kpi"><b>${llm.in_flight}</b><span>in flight (${llm.thinking_now} thinking)</span></div>
+      <div class="kpi"><b>${llm.tok_s_now}</b><span>tok/s now (whole run)</span></div>
+      <div class="kpi"><b>${num(llm.ttft_p50_sec, " s")}</b><span>TTFT p50 (p90 ${num(llm.ttft_p90_sec, " s")})</span></div>
+      <div class="kpi"><b>${num(llm.tok_s_p50)}</b><span>tok/s per call, p50</span></div>
+      <div class="kpi"><b>${num(llm.call_sec_p50, " s")}</b><span>call p50 (max ${num(llm.call_sec_max, " s")})</span></div>
+      <div class="kpi"><b>${llm.calls}</b><span>calls (${llm.errors} failed, ${llm.length_stops} cut)</span></div>
+      <div class="kpi"><b>${k(llm.completion_tokens)}</b><span>output tokens (${k(llm.reasoning_tokens)} reasoning)</span></div>
+      <div class="kpi"><b>${k(llm.prompt_tokens)}</b><span>prompt tokens (${k(llm.cached_tokens)} cached)</span></div></div>`;
+    const rows = (llm.tasks || []).filter((t) => t.calls || t.in_flight);
+    if (rows.length) {
+      html += `<div class="panel" style="margin-bottom:16px"><table><thead><tr><th>Task</th><th>Now</th><th>Calls</th><th>TTFT p50</th><th>tok/s p50</th><th>Call p50</th><th>Output tok</th><th>Failed</th></tr></thead><tbody>`;
+      for (const t of rows) {
+        const now_ = t.now && t.in_flight ? `<span class="state ${t.now.phase === "writing" ? "running" : t.now.phase === "thinking" ? "paused" : "queued"}">${esc(t.now.phase)} ${t.now.elapsed_sec}s</span> ${t.now.tokens} tok` : "";
+        html += `<tr><td class="mono">${esc(t.task ?? "(not attributed)")}</td><td>${now_}</td><td>${t.calls}</td><td class="mono">${num(t.ttft_p50_sec, " s")}</td>
+          <td class="mono">${num(t.tok_s_p50)}</td><td class="mono">${num(t.call_sec_p50, " s")}</td><td class="mono">${k(t.completion_tokens)}</td><td>${t.errors || ""}</td></tr>`;
+      }
+      html += "</tbody></table></div>";
+    }
+  }
   const errors = Object.entries(d.error_types || {});
   if (errors.length) html += `<h2>Errors by type</h2><div class="panel row">${errors.map(([k, n]) => `<span class="mono">${esc(k)}: ${n}</span>`).join(" · ")}</div>`;
   html += `<h2>Tasks</h2><div class="panel"><table><thead><tr><th>Task</th><th>State</th><th>Phase</th><th>Reward</th><th>Error</th><th>Attempts</th></tr></thead><tbody>`;

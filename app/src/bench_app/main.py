@@ -1,5 +1,6 @@
 """The app: MCP tools at /mcp (the primary interface, for agents), the dashboard's REST API under /api,
 the live view WebSocket and the dashboard."""
+import asyncio
 import contextlib
 import logging
 from pathlib import Path
@@ -8,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from bench_app import api, stream
+from bench_app import api, relay, stream
 from bench_app.config import Settings, load_settings
 from bench_app.harbor import Harbor
 from bench_app.service import Bench, BenchError
@@ -17,6 +18,20 @@ from bench_app.tools import build_tools
 
 STATIC = Path(__file__).parent / "static"
 logging.basicConfig(level=logging.INFO)
+
+
+async def _advance_index_runs(bench: Bench, interval: float) -> None:
+    """Index runs go on without anyone watching: start each next benchmark when the previous run has ended."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await bench.advance_index_runs()
+        except Exception:
+            logging.getLogger("bench_app").exception("advancing index runs")
+
+
+async def relay_close(app: FastAPI) -> None:
+    await app.state.relay.aclose()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -30,11 +45,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await store.open()
         harbor = Harbor(settings.harbor_url, settings.harbor_api_key)
         app.state.settings, app.state.store, app.state.harbor = settings, store, harbor
-        app.state.bench = holder["bench"] = Bench(settings, store, harbor)
+        app.state.bench = holder["bench"] = bench = Bench(settings, store, harbor)
+        app.state.relay = bench.relay = relay.Relay(bench)
+        scheduler = asyncio.create_task(_advance_index_runs(bench, settings.index_interval_sec))
         try:
             async with mcp.session_manager.run():
                 yield
         finally:
+            scheduler.cancel()
+            await relay_close(app)
             await harbor.aclose()
 
     app = FastAPI(title="bench-app", version="0.2.0", lifespan=lifespan,
@@ -47,6 +66,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(api.router)
     app.include_router(stream.router)
+    app.include_router(relay.router)
 
     @app.get("/api/config", summary="Read the app's configuration")
     async def config() -> dict:

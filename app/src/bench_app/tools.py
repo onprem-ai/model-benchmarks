@@ -12,7 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from bench_app.service import (Bench, BenchmarkInfo, EndpointAdded, FileContent, ModelCheck, OfferedModel, Overview,
-                               RunStatus, TaskDetail, TaskPeek, TaskRow, TaskSteps)
+                               IndexRunStatus, LlmStats, RunStatus, TaskDetail, TaskPeek, TaskRow, TaskSteps)
 from bench_app.store import Endpoint, Model, Run
 
 INSTRUCTIONS = """\
@@ -28,6 +28,8 @@ Typical flow:
 2. start_run(model, benchmark, concurrency). For a quick test first: limit=3.
 3. run_status(run, wait_seconds=120) returns as soon as something changes (or at the timeout): no sleep loops.
    set_concurrency changes tasks at once while the run goes; pause_run, resume_run, cancel_run.
+   The whole index for a model: start_index_run (one benchmark after the other), index_run_status.
+   The model calls go through the app's relay: llm_stats shows TTFT, tokens per second and tokens, per task too.
 4. When tasks fail: list_tasks(errors_only=true), task_detail (exception, verifier output, files),
    task_steps (what the agent did), read_task_file, peek_task (live terminal of a running task).
    retry_errors once the cause is fixed.
@@ -160,11 +162,52 @@ def build_tools(bench: "callable") -> FastMCP:
         limit: Annotated[int | None, Field(gt=0, description="only the first N tasks (a quick test run)")] = None,
         tasks: Annotated[list[str] | None, Field(description="only these task ids")] = None,
         agent: Annotated[Literal["oracle", "nop"] | None, Field(description="check the task set without a model: oracle runs the reference solutions (OfficeBench has none), nop does nothing")] = None,
+        relay: Annotated[bool, Field(description="model calls through the app's relay (live text, TTFT, tokens/s per call); false: the agents call the endpoint directly")] = True,
     ) -> RunStatus:
         """Starts one benchmark for one model. Returns the run's status; follow it with run_status(wait_seconds=...).
         A run with limit or tasks is a partial run: its score counts only its own tasks."""
         return await bench().start_run(model=model, benchmark=benchmark, concurrency=concurrency, tasks=tasks,
-                                       limit=limit, agent=agent)
+                                       limit=limit, agent=agent, relay=relay)
+
+    @mcp.tool()
+    async def start_index_run(
+        model: Annotated[str, Field(description="model name or id")],
+        benchmarks: Annotated[list[str] | None, Field(description="benchmark keys in run order; default: every prepared benchmark of the index")] = None,
+        concurrency: Annotated[int, Field(ge=1, le=256, description="tasks at once in each run")] = 4,
+        limit: Annotated[int | None, Field(gt=0, description="only the first N tasks of each benchmark (a test of the whole index)")] = None,
+    ) -> IndexRunStatus:
+        """Runs the whole index for a model: one benchmark after the other, each as its own run. The app starts the
+        next benchmark when a run has ended (finished or cancelled), also while nobody watches. A benchmark that
+        cannot start is skipped with a note. Follow it with index_run_status(wait_seconds=...)."""
+        return await bench().start_index_run(model=model, benchmarks=benchmarks, concurrency=concurrency, limit=limit)
+
+    @mcp.tool()
+    async def index_run_status(
+        index_run: Annotated[str, Field(description="index_run_id, or 'latest'")] = "latest",
+        wait_seconds: Annotated[float, Field(ge=0, le=300, description="wait up to this long for a change (a run started or ended, tasks finished)")] = 0,
+    ) -> IndexRunStatus:
+        """Where an index run is: each benchmark's state, run id, progress and score."""
+        return await bench().index_run_status(index_run, wait_seconds)
+
+    @mcp.tool()
+    async def cancel_index_run(
+        index_run: Annotated[str, Field(description="index_run_id, or 'latest'")] = "latest",
+    ) -> IndexRunStatus:
+        """Stops an index run: no further benchmark starts, and the run going now is cancelled (its finished tasks
+        stay)."""
+        return await bench().cancel_index_run(index_run)
+
+    @mcp.tool()
+    async def llm_stats(
+        run: Run_ = "latest",
+        by_task: Annotated[bool, Field(description="also one row per task, with what its latest model call is doing now")] = False,
+        task: Annotated[str | None, Field(description="only this task")] = None,
+    ) -> LlmStats:
+        """The run's model calls, measured by the relay: calls, errors, TTFT (p50, p90), output tokens per second
+        per call (p50) and for the whole run now, call durations, tokens (prompt, completion, reasoning, cached),
+        calls cut at the output limit. With by_task: the same per task, and each task's current call (waiting,
+        thinking, writing). A slow run: compare ttft (queueing, prefill) with tok_s (decoding)."""
+        return await bench().llm_stats(run, by_task=by_task, task=task)
 
     @mcp.tool()
     async def run_status(

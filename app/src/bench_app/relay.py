@@ -1,0 +1,396 @@
+"""The model relay: a run's agents call the model through the app, at /relay/{run_id}/v1/..., never directly.
+
+What it gives:
+- live text: every chat completion is streamed from the endpoint, so the live view shows what the model writes
+  while it writes (also when the agent asked for a complete answer; the relay then assembles that answer);
+- numbers per call: time to first token (TTFT), time to the first answer token (after the reasoning), duration,
+  output tokens per second, prompt/completion/reasoning/cached tokens; kept in the llm_calls table;
+- the endpoint key stays in the app: agents get the run's relay token as their API key.
+
+Which task a call belongs to: terminus-2 and mini-swe-agent send the trial's session id
+({trial}__agent..., in the X-Session-ID header or the body's session_id). Aider sends none; its calls are
+matched by the task's instruction, which is in the conversation's first user message.
+"""
+import asyncio
+import hashlib
+import json
+import logging
+import re
+import secrets
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+log = logging.getLogger("bench_app.relay")
+router = APIRouter()
+
+TAIL_CHARS = 3000          # streamed text kept per call for the live view
+THROUGHPUT_WINDOW = 10.0   # seconds over which the run's output tokens per second are counted
+DISCONNECT_CHECK_SEC = 2.0
+
+
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def task_of_session(session: str | None) -> str | None:
+    """'1-1_3__AMAcJUG__agent' or '..._agent-summarization-1-summary' -> '1-1_3' (the trial name minus its suffix)."""
+    if not session or "__" not in session:
+        return None
+    trial = session.split("__agent")[0] if "__agent" in session else session
+    return trial.rsplit("__", 1)[0] if "__" in trial else None
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+@dataclass
+class Call:
+    call_id: str
+    run_id: str
+    task: str | None
+    started: float
+    started_at: str
+    first_token: float | None = None
+    first_content: float | None = None
+    ended: float | None = None
+    chunks: int = 0                 # streamed pieces (about one token each); the usage gives the exact count
+    reasoning: str = ""             # tail of the reasoning text
+    content: str = ""               # tail of the answer text
+    reasoning_total: int = 0        # characters streamed so far (the live view sends only what is new)
+    content_total: int = 0
+    usage: dict | None = None
+    finish_reason: str | None = None
+    status: int | None = None
+    error: str | None = None
+
+    @property
+    def phase(self) -> str:
+        if self.ended is not None:
+            return "error" if self.error else "done"
+        if self.first_token is None:
+            return "waiting"        # prefill or queued at the endpoint
+        return "thinking" if self.first_content is None else "writing"
+
+    def ttft(self) -> float | None:
+        return None if self.first_token is None else self.first_token - self.started
+
+    def completion_tokens(self) -> int:
+        return int((self.usage or {}).get("completion_tokens") or self.chunks)
+
+    def tok_s(self, now: float | None = None) -> float | None:
+        if self.first_token is None:
+            return None
+        end = self.ended if self.ended is not None else (now or time.monotonic())
+        span = end - self.first_token
+        return round(self.completion_tokens() / span, 1) if span > 0.2 else None
+
+    def live(self, now: float) -> dict:
+        return {"call_id": self.call_id, "phase": self.phase, "elapsed_sec": round((self.ended or now) - self.started, 1),
+                "ttft_sec": None if self.ttft() is None else round(self.ttft(), 2), "tokens": self.completion_tokens(),
+                "tok_s": self.tok_s(now), "finish_reason": self.finish_reason, "error": self.error}
+
+    def row(self) -> dict:
+        usage = self.usage or {}
+        details = usage.get("completion_tokens_details") or {}
+        prompt_details = usage.get("prompt_tokens_details") or {}
+        return {"call_id": self.call_id, "run_id": self.run_id, "task": self.task, "started_at": self.started_at,
+                "ttft_sec": None if self.ttft() is None else round(self.ttft(), 3),
+                "first_content_sec": None if self.first_content is None else round(self.first_content - self.started, 3),
+                "duration_sec": None if self.ended is None else round(self.ended - self.started, 3),
+                "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": self.completion_tokens(),
+                "reasoning_tokens": details.get("reasoning_tokens"), "cached_tokens": prompt_details.get("cached_tokens"),
+                "finish_reason": self.finish_reason, "status": self.status, "error": self.error}
+
+
+@dataclass
+class Target:
+    base_url: str
+    api_key: str
+    token: str
+    instructions: dict[str, str] = field(default_factory=dict)   # task -> normalized instruction
+    by_conversation: dict[str, str | None] = field(default_factory=dict)  # hash of the first user message -> task
+    by_session: dict[str, str] = field(default_factory=dict)     # session id -> task, once matched
+
+
+class Relay:
+    def __init__(self, bench):
+        self.bench = bench
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(connect=20, read=900, write=60, pool=None),
+                                      limits=httpx.Limits(max_connections=1024, max_keepalive_connections=256))
+        self.targets: dict[str, Target] = {}
+        self.inflight: dict[str, Call] = {}
+        self.last: dict[tuple[str, str], Call] = {}           # (run, task) -> latest call
+        self.events: dict[str, deque] = {}                    # run -> (time, tokens) for throughput
+
+    async def aclose(self) -> None:
+        await self.http.aclose()
+
+    # ------------------------------------------------ routing a call
+    async def _target(self, run_id: str) -> Target | None:
+        target = self.targets.get(run_id)
+        if target is None:
+            run = await self.bench.store.run(run_id)
+            if run is None or not run.relay_token:
+                return None
+            model = await self.bench.store.model(run.model_id)
+            endpoint = await self.bench.store.endpoint(model.endpoint_id)
+            target = self.targets[run_id] = Target(base_url=endpoint.base_url,
+                                                   api_key=self.bench.store.api_key(endpoint.endpoint_id),
+                                                   token=run.relay_token)
+            target.instructions = self._instructions(run)
+        return target
+
+    def _instructions(self, run) -> dict[str, str]:
+        from bench_app.benchmarks import BY_KEY
+        root = Path(self.bench.settings.work_dir) / BY_KEY[run.benchmark_key].task_dir
+        out = {}
+        for d in root.iterdir() if root.is_dir() else []:
+            f = d / "instruction.md"
+            if f.is_file():
+                out[d.name] = _norm(f.read_text(errors="replace"))[:20000]
+        return out
+
+    def _task(self, target: Target, request: Request, body: dict) -> str | None:
+        """The task of a call: from a session id named after the trial, else from the task's instruction in the
+        conversation's first user message (Aider sends no session id; terminus-2 sends a random one)."""
+        session = request.headers.get("x-session-id") or body.get("session_id")
+        task = task_of_session(session)
+        if task:
+            return task
+        if session and session in target.by_session:
+            return target.by_session[session]
+        task = self._task_by_instruction(target, body)
+        if task and session:
+            target.by_session[session] = task
+        return task
+
+    @staticmethod
+    def _task_by_instruction(target: Target, body: dict) -> str | None:
+        first = next((m for m in body.get("messages") or [] if m.get("role") == "user"), None)
+        text = first.get("content") if first else None
+        if isinstance(text, list):
+            text = " ".join(p.get("text", "") for p in text if isinstance(p, dict))
+        if not isinstance(text, str):
+            return None
+        key = hashlib.sha1(text.encode()).hexdigest()
+        if key not in target.by_conversation:
+            norm = _norm(text)
+            hits = [t for t, ins in target.instructions.items() if len(ins) > 40 and ins in norm]
+            target.by_conversation[key] = max(hits, key=lambda t: len(target.instructions[t])) if hits else None
+        return target.by_conversation[key]
+
+    # ------------------------------------------------ the call
+    async def handle(self, run_id: str, path: str, request: Request) -> Response:
+        target = await self._target(run_id)
+        if target is None:
+            return JSONResponse({"error": {"message": f"no run {run_id} with a model relay"}}, status_code=404)
+        auth = request.headers.get("authorization", "")
+        if not secrets.compare_digest(auth.removeprefix("Bearer ").strip(), target.token):
+            return JSONResponse({"error": {"message": "wrong relay token for this run"}}, status_code=401)
+        url = f"{target.base_url}/{path}"
+        headers = {"Authorization": f"Bearer {target.api_key}", "Content-Type": "application/json"}
+        if request.method != "POST" or path.rstrip("/") != "chat/completions":
+            upstream = await self.http.request(request.method, url, headers=headers, content=await request.body(),
+                                               params=request.query_params)
+            return Response(upstream.content, status_code=upstream.status_code,
+                            media_type=upstream.headers.get("content-type"))
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"error": {"message": "the request body is not JSON"}}, status_code=400)
+        client_stream = bool(body.get("stream"))
+        body["stream"] = True
+        body["stream_options"] = {**(body.get("stream_options") or {}), "include_usage": True}
+        call = Call(call_id=secrets.token_hex(8), run_id=run_id, task=self._task(target, request, body),
+                    started=time.monotonic(), started_at=_now())
+        self.inflight[call.call_id] = call
+        if call.task:
+            self.last[(run_id, call.task)] = call
+        try:
+            upstream = await self.http.send(self.http.build_request("POST", url, json=body, headers=headers), stream=True)
+        except httpx.HTTPError as exc:
+            await self._finish(call, status=502, error=f"{type(exc).__name__}: {exc}")
+            return JSONResponse({"error": {"message": f"model relay: endpoint not reachable: {exc}"}}, status_code=502)
+        call.status = upstream.status_code
+        if upstream.status_code >= 400 or "text/event-stream" not in upstream.headers.get("content-type", ""):
+            data = await upstream.aread()
+            await upstream.aclose()
+            if upstream.status_code >= 400:
+                await self._finish(call, status=upstream.status_code, error=data[:500].decode(errors="replace"))
+            else:  # the endpoint answered without streaming: take its usage, no live text
+                try:
+                    whole = json.loads(data)
+                    call.usage = whole.get("usage")
+                    call.first_token = call.first_content = time.monotonic()
+                    choice = (whole.get("choices") or [{}])[0]
+                    call.finish_reason = choice.get("finish_reason")
+                    text = (choice.get("message") or {}).get("content") or ""
+                    call.content, call.content_total = text[-TAIL_CHARS:], len(text)
+                except ValueError:
+                    pass
+                await self._finish(call, status=upstream.status_code)
+            return Response(data, status_code=upstream.status_code, media_type=upstream.headers.get("content-type"))
+        if client_stream:
+            return StreamingResponse(self._pass_through(call, upstream), media_type="text/event-stream")
+        return await self._assemble(call, upstream, request)
+
+    def _take(self, call: Call, chunk: dict, acc: dict | None) -> None:
+        """One streamed chunk: timing, live text, usage; acc collects the whole answer when the agent wants it."""
+        if chunk.get("usage"):
+            call.usage = chunk["usage"]
+        if acc is not None:
+            for k in ("id", "model", "created", "system_fingerprint"):
+                if chunk.get(k) is not None:
+                    acc.setdefault(k, chunk[k])
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            content = delta.get("content")
+            tool_calls = delta.get("tool_calls")
+            now = time.monotonic()
+            if reasoning or content or tool_calls:
+                call.chunks += 1
+                if call.first_token is None:
+                    call.first_token = now
+                ev = self.events.setdefault(call.run_id, deque())
+                ev.append((now, 1))
+            if reasoning:
+                call.reasoning = (call.reasoning + reasoning)[-TAIL_CHARS:]
+                call.reasoning_total += len(reasoning)
+            if content or tool_calls:
+                if call.first_content is None:
+                    call.first_content = now
+                text = (content or "") + "".join((t.get("function") or {}).get("arguments") or ""
+                                                 for t in tool_calls or [])
+                call.content = (call.content + text)[-TAIL_CHARS:]
+                call.content_total += len(text)
+            if choice.get("finish_reason"):
+                call.finish_reason = choice["finish_reason"]
+            if acc is not None:
+                slot = acc.setdefault("choices", {}).setdefault(choice.get("index", 0), {
+                    "role": "assistant", "content": [], "reasoning": [], "tool_calls": {}, "finish_reason": None})
+                if delta.get("role"):
+                    slot["role"] = delta["role"]
+                if content:
+                    slot["content"].append(content)
+                if reasoning:
+                    slot["reasoning"].append(reasoning)
+                for t in tool_calls or []:
+                    tc = slot["tool_calls"].setdefault(t.get("index", 0), {"id": None, "type": "function",
+                                                                          "function": {"name": "", "arguments": ""}})
+                    if t.get("id"):
+                        tc["id"] = t["id"]
+                    fn = t.get("function") or {}
+                    tc["function"]["name"] += fn.get("name") or ""
+                    tc["function"]["arguments"] += fn.get("arguments") or ""
+                if choice.get("finish_reason"):
+                    slot["finish_reason"] = choice["finish_reason"]
+
+    @staticmethod
+    def _chunks(line: str):
+        if not line.startswith("data:"):
+            return None
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            return None
+        try:
+            return json.loads(data)
+        except ValueError:
+            return None
+
+    async def _pass_through(self, call: Call, upstream: httpx.Response):
+        error = None
+        try:
+            async for line in upstream.aiter_lines():
+                if (chunk := self._chunks(line)) is not None:
+                    self._take(call, chunk, None)
+                yield line + "\n"
+        except httpx.HTTPError as exc:
+            error = f"stream broke: {type(exc).__name__}: {exc}"
+        except asyncio.CancelledError:
+            error = "the agent closed the connection"
+            raise
+        finally:
+            await upstream.aclose()
+            await self._finish(call, error=error)
+
+    async def _assemble(self, call: Call, upstream: httpx.Response, request: Request) -> Response:
+        acc: dict = {}
+        error, checked = None, time.monotonic()
+        try:
+            async for line in upstream.aiter_lines():
+                if (chunk := self._chunks(line)) is not None:
+                    self._take(call, chunk, acc)
+                if time.monotonic() - checked > DISCONNECT_CHECK_SEC:
+                    checked = time.monotonic()
+                    if await request.is_disconnected():  # the agent gave up (its timeout): stop the generation too
+                        error = "the agent closed the connection"
+                        break
+        except httpx.HTTPError as exc:
+            error = f"stream broke: {type(exc).__name__}: {exc}"
+        finally:
+            await upstream.aclose()
+        await self._finish(call, error=error)
+        if error:
+            return JSONResponse({"error": {"message": f"model relay: {error}"}}, status_code=502)
+        choices = []
+        for index, slot in sorted((acc.get("choices") or {0: {"role": "assistant", "content": [], "reasoning": [],
+                                                              "tool_calls": {}, "finish_reason": "stop"}}).items()):
+            message: dict = {"role": slot["role"], "content": "".join(slot["content"]) or None}
+            if slot["reasoning"]:
+                message["reasoning_content"] = "".join(slot["reasoning"])
+            if slot["tool_calls"]:
+                message["tool_calls"] = [tc for _, tc in sorted(slot["tool_calls"].items())]
+            choices.append({"index": index, "message": message, "finish_reason": slot["finish_reason"]})
+        whole = {"id": acc.get("id") or f"relay-{call.call_id}", "object": "chat.completion",
+                 "created": acc.get("created") or int(time.time()), "model": acc.get("model"), "choices": choices,
+                 "usage": call.usage}
+        if acc.get("system_fingerprint"):
+            whole["system_fingerprint"] = acc["system_fingerprint"]
+        return JSONResponse(whole)
+
+    async def _finish(self, call: Call, status: int | None = None, error: str | None = None) -> None:
+        call.ended = time.monotonic()
+        if status is not None:
+            call.status = status
+        call.error = error or call.error
+        self.inflight.pop(call.call_id, None)
+        try:
+            await self.bench.store.add_llm_call(call.row())
+        except Exception:  # the numbers are a view; a failed write must not fail the agent's call
+            log.exception("could not store model call %s", call.call_id)
+
+    # ------------------------------------------------ what the views read
+    def throughput(self, run_id: str) -> float:
+        ev = self.events.get(run_id)
+        if not ev:
+            return 0.0
+        cutoff = time.monotonic() - THROUGHPUT_WINDOW
+        while ev and ev[0][0] < cutoff:
+            ev.popleft()
+        return round(sum(n for _, n in ev) / THROUGHPUT_WINDOW, 1)
+
+    def live(self, run_id: str) -> dict:
+        """Calls in flight, output tokens per second over the last seconds, and the latest call per task."""
+        now = time.monotonic()
+        inflight = [c for c in self.inflight.values() if c.run_id == run_id]
+        tasks = {}
+        for (run, task), call in self.last.items():
+            if run == run_id:
+                tasks[task] = {**call.live(now), "call": call}
+        return {"in_flight": len(inflight), "thinking": sum(c.phase == "thinking" for c in inflight),
+                "waiting": sum(c.phase == "waiting" for c in inflight), "tok_s": self.throughput(run_id),
+                "tasks": tasks}
+
+
+@router.api_route("/relay/{run_id}/v1/{path:path}", methods=["GET", "POST"], include_in_schema=False)
+async def relay_route(run_id: str, path: str, request: Request) -> Response:
+    return await request.app.state.relay.handle(run_id, path, request)

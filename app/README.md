@@ -13,6 +13,8 @@ client of the same service.
 | `overview` | everything at once: harbor state, benchmarks (prepared or not), endpoints, models, the index, active runs |
 | `add_endpoint`, `list_endpoint_models`, `add_model`, `check_model` | an API and its models; `check_model` sends one real request with the model's settings |
 | `start_run` | one benchmark for one model (`limit` for a quick test) |
+| `start_index_run`, `index_run_status`, `cancel_index_run` | the whole index for a model: one benchmark after the other |
+| `llm_stats` | the run's model calls: TTFT, tokens per second, tokens; per task with `by_task` |
 | `run_status` | progress, score, errors by type, ETA, a hint; `wait_seconds` returns as soon as something changes |
 | `set_concurrency`, `pause_run`, `resume_run`, `cancel_run`, `retry_errors` | control a run while it goes |
 | `list_tasks`, `task_detail`, `task_steps`, `read_task_file`, `peek_task` | a task's exception, verifier output, agent steps, files and live terminal, without a shell |
@@ -25,7 +27,9 @@ For a human:
   while a run goes: a higher number starts waiting tasks at once, a lower one lets running tasks finish.
   You can also pause, resume and cancel a run, and retry the tasks that ended in an error.
 - **Live view**: the terminals of the running tasks, in a grid (the agent terminus-2 only; other agents
-  show their phase).
+  show their phase), and under each what the model writes now (reasoning grey, answer white) with the
+  call's TTFT and tokens per second; the header shows the calls in flight and the run's tokens per second.
+- **Index runs**: "Run whole index" in a model's row runs every prepared benchmark, one after the other.
 
 ## How it works
 
@@ -40,6 +44,30 @@ Three Compose services:
 The app keeps endpoints, models and runs; Harbor keeps the tasks, their results and their files
 (under `$ACB_WORK_DIR/harbor-serve`). An endpoint's API key goes to a file (mode 600) in the app's
 volume and is never returned by any route.
+
+### Model relay
+
+A run's agents call the model through the app (`/relay/{run}/v1`), not the endpoint directly. The relay
+asks the endpoint for a streamed answer, measures each call (time to first token, time to the first answer
+token, duration, output tokens per second, prompt, completion, reasoning and cached tokens) and hands the
+agent the answer the way it asked for it (streamed, or assembled whole). The agents get a token of the run
+as their API key; the endpoint's key stays in the app. A call is matched to its task by the trial's session
+id where the agent sends one, else by the task's instruction in the conversation's first user message;
+Aider's helper calls (commit messages) carry neither and count as not attributed. `start_run` with
+`relay=false` gives the agents the endpoint directly (then there are no call figures).
+
+terminus-2 calls the model from the harbor container, which reaches the app by its service name.
+mini-swe-agent and Aider call it from inside the task container, through the host: with Docker Desktop at
+`host.docker.internal` (the default). On a Linux host publish the app on the docker bridge address and say
+so: `BENCH_BIND=172.17.0.1 BENCH_RELAY_URL_TASKS=http://172.17.0.1:8400` (the dashboard is then at that
+address). Tasks without network (the office benchmarks) use terminus-2, so the relay does not need them
+to have any.
+
+### Index runs
+
+`start_index_run` (or "Run whole index") queues the prepared benchmarks of the index for a model. The app
+starts the next one when a run has ended (finished or cancelled), checking every 10 seconds, also while
+nobody watches and across app restarts. A benchmark that cannot start is skipped with a note.
 
 ## Start
 
@@ -71,6 +99,8 @@ docker daemon resolves the bind mounts of the task containers Harbor starts.
 | `HARBOR_SRC` | `../../harbor` | the Harbor fork checkout |
 | `HARBOR_MAX_CONCURRENT` | `32` | tasks at once across all runs |
 | `BENCH_PORT`, `HARBOR_PORT` | `8400`, `8390` | published ports |
+| `BENCH_BIND` | `127.0.0.1` | address the app is published on (Linux: the docker bridge address, for the relay) |
+| `BENCH_RELAY_URL_TASKS` | `http://host.docker.internal:8400` | the app as task containers reach it |
 
 ## Use
 
@@ -91,8 +121,9 @@ solutions, so an oracle run fails there.
 
 ## Known limits
 
-- Aider Polyglot runs Harbor's built-in aider agent, which sends Aider's default sampling and not the
-  model's. The command-line run (`accuracy/host/run_job.sh`) uses `aider_settings_agent.py` instead.
+- Aider gets the model's sampling through the `extra_params` option of our Harbor fork, plus a 32768 token
+  output limit (like the other agents); the command-line run (`accuracy/host/run_job.sh`) sets no limit.
+- SWE-bench publishes its task images for x86_64 only: SWE-bench polyglot does not run on an ARM host.
 - Result files for the catalog are not written yet: the run's figures are in the app, the task files
   in `$ACB_WORK_DIR/harbor-serve`. The writer step comes next.
 

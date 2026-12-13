@@ -6,6 +6,9 @@ benchmarks by key), and every error says what to do next.
 """
 import asyncio
 import json
+import logging
+import secrets
+import statistics
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,10 +20,11 @@ from bench_app.benchmarks import (BENCHMARKS, BY_KEY, AgentKind, Benchmark, Mode
                                   job_config, task_names)
 from bench_app.config import Settings
 from bench_app.harbor import Harbor, HarborError
-from bench_app.store import Endpoint, Model, Run, Store, new_id, now
+from bench_app.store import Endpoint, IndexRun, Model, Run, Store, new_id, now
 
 ACTIVE = {"queued", "running", "paused", "cancelling"}
 MAX_WAIT_SEC = 300
+log = logging.getLogger("bench_app.service")
 
 
 class BenchError(Exception):
@@ -106,6 +110,46 @@ class TaskRow(BaseModel):
     duration_sec: float | None = None
 
 
+class LlmFigures(BaseModel):
+    """Model calls through the relay. tok_s: output tokens per second of one call after its first token."""
+    calls: int
+    errors: int = Field(description="calls that failed (endpoint error, broken stream, agent gave up)")
+    in_flight: int = Field(description="calls running now")
+    ttft_p50_sec: float | None = Field(description="time to first token (reasoning or answer), median")
+    ttft_p90_sec: float | None
+    tok_s_p50: float | None = Field(description="output tokens per second of a call, median")
+    call_sec_p50: float | None = Field(description="duration of a call, median")
+    call_sec_max: float | None
+    prompt_tokens: int
+    completion_tokens: int
+    reasoning_tokens: int
+    cached_tokens: int
+    length_stops: int = Field(description="calls cut at the output limit (finish_reason length)")
+
+
+class LlmTask(LlmFigures):
+    task: str | None = Field(description="None: calls the relay could not attribute to a task")
+    now: dict | None = Field(default=None, description="the task's latest call: phase (waiting, thinking, "
+                                                       "writing, done, error), elapsed_sec, ttft_sec, tokens, tok_s")
+
+
+class LlmStats(LlmFigures):
+    run_id: str
+    relay: bool = Field(description="whether the run's model calls go through the relay (else no figures)")
+    tok_s_now: float = Field(description="output tokens per second of the whole run over the last 10 seconds")
+    thinking_now: int = Field(description="calls in flight that are still in their reasoning")
+    tasks: list[LlmTask] | None = Field(default=None, description="per task, with by_task")
+
+
+class LlmBrief(BaseModel):
+    in_flight: int
+    tok_s_now: float
+    ttft_p50_sec: float | None
+    tok_s_p50: float | None
+    calls: int
+    errors: int
+
+
 class RunningTask(BaseModel):
     task: str
     phase: str | None
@@ -135,6 +179,7 @@ class RunStatus(BaseModel):
     changed: bool | None = Field(default=None, description="with wait_seconds: whether anything changed while waiting")
     harbor_error: str | None = None
     hint: str | None = Field(default=None, description="the next useful step, if one stands out")
+    llm: LlmBrief | None = Field(default=None, description="model calls through the relay; llm_stats has more")
 
 
 class RunDetail(BaseModel):
@@ -232,6 +277,36 @@ class Overview(BaseModel):
     models: list[Model]
     index: list[dict] = Field(description="per model: benchmark key -> latest result ('63.3% finished', 'running 12/150', '-')")
     active_runs: list[RunStatus]
+    active_index_runs: list["IndexRunStatus"] = Field(default_factory=list)
+
+
+class IndexItem(BaseModel):
+    benchmark: str
+    title: str
+    state: str = Field(description="pending, queued, running, paused, finished, cancelled or skipped")
+    run_id: str | None = None
+    n_tasks: int | None = None
+    finished: int | None = None
+    score: float | None = None
+    note: str | None = Field(default=None, description="why a benchmark was skipped")
+
+
+class IndexRunStatus(BaseModel):
+    index_run_id: str
+    model: str
+    state: str = Field(description="running, finished or cancelled")
+    concurrency: int
+    task_limit: int | None
+    items: list[IndexItem] = Field(description="the benchmarks in the order they run")
+    current: str | None = Field(description="benchmark key of the run going now")
+    done: int = Field(description="benchmarks finished, cancelled or skipped")
+    created_at: str
+    finished_at: str | None
+    changed: bool | None = Field(default=None, description="with wait_seconds: whether anything changed while waiting")
+    hint: str | None = None
+
+
+Overview.model_rebuild()
 
 
 # ---------------------------------------------------------------- the service
@@ -239,6 +314,7 @@ class Overview(BaseModel):
 class Bench:
     def __init__(self, settings: Settings, store: Store, harbor: Harbor):
         self.settings, self.store, self.harbor = settings, store, harbor
+        self.relay = None  # the model relay (relay.Relay), set by the app at startup
 
     @property
     def harbor_files(self) -> Path:
@@ -550,7 +626,8 @@ class Bench:
         return await self._store_figures(run, job, rows), job, rows
 
     async def start_run(self, *, model: str, benchmark: str, concurrency: int = 4, tasks: list[str] | None = None,
-                        limit: int | None = None, agent: AgentKind | None = None) -> RunStatus:
+                        limit: int | None = None, agent: AgentKind | None = None, relay: bool = True,
+                        index_run_id: str | None = None) -> RunStatus:
         m = await self.model_ref(model)
         b = self.benchmark_ref(benchmark)
         if not 1 <= concurrency <= 256:
@@ -570,19 +647,27 @@ class Bench:
         if limit:
             names = names[:limit]
         endpoint = await self.store.endpoint(m.endpoint_id)
-        settings = ModelSettings(base_url=endpoint.base_url, model_id=m.served_model_name, temperature=m.temperature,
-                                 top_p=m.top_p, reasoning_effort=m.reasoning_effort, context_tokens=m.context_tokens)
         run_id, kind = new_id("run"), agent or b.agent
-        config = job_config(b, names, settings=self.settings, model=settings,
-                            api_key=self.store.api_key(endpoint.endpoint_id), concurrency=concurrency,
-                            job_name=f"{b.key}-{m.name}-{run_id}".replace("/", "_"), agent=kind)
+        # Through the relay (default) the agents get the app's relay address and a token of this run as key;
+        # the endpoint's key stays in the app.
+        relay_token = secrets.token_urlsafe(24) if relay and kind not in ("oracle", "nop") else None
+        if relay_token:
+            reach = self.settings.relay_url_harbor if kind == "terminus-2" else self.settings.relay_url_tasks
+            base_url, api_key = f"{reach.rstrip('/')}/relay/{run_id}/v1", relay_token
+        else:
+            base_url, api_key = endpoint.base_url, self.store.api_key(endpoint.endpoint_id)
+        settings = ModelSettings(base_url=base_url, model_id=m.served_model_name, temperature=m.temperature,
+                                 top_p=m.top_p, reasoning_effort=m.reasoning_effort, context_tokens=m.context_tokens)
+        config = job_config(b, names, settings=self.settings, model=settings, api_key=api_key,
+                            concurrency=concurrency, job_name=f"{b.key}-{m.name}-{run_id}".replace("/", "_"),
+                            agent=kind)
         try:
             job_id = await self.harbor.submit(config, idempotency_key=run_id)
         except HarborError as exc:
             raise _harbor_failed(exc) from exc
         run = Run(run_id=run_id, model_id=m.model_id, benchmark_key=b.key, agent=kind, harbor_job_id=job_id,
                   n_tasks=len(names), state="queued", n_finished=0, n_errors=0, score=None, created_at=now(),
-                  finished_at=None)
+                  finished_at=None, index_run_id=index_run_id, relay_token=relay_token)
         await self.store.add_run(run)
         return await self.status(run_id)
 
@@ -651,7 +736,56 @@ class Bench:
             error_types=errors, running_tasks=running[:20], recent=recent, elapsed_sec=_age(job.get("started_at")),
             eta_sec=round(eta) if eta else None)
         status.hint = self._hint(status)
+        if run.relay_token:
+            s = await self.llm_stats(run.run_id)
+            status.llm = LlmBrief(in_flight=s.in_flight, tok_s_now=s.tok_s_now, ttft_p50_sec=s.ttft_p50_sec,
+                                  tok_s_p50=s.tok_s_p50, calls=s.calls, errors=s.errors)
         return status
+
+    # ------------------------------------------------ model calls (relay)
+    @staticmethod
+    def _figures(rows: list[dict], inflight: int) -> dict:
+        def pct(values: list[float], p: float) -> float | None:
+            values = sorted(v for v in values if v is not None)
+            return round(values[min(len(values) - 1, int(p * len(values)))], 2) if values else None
+
+        rates = [r["completion_tokens"] / (r["duration_sec"] - r["ttft_sec"]) for r in rows
+                 if r["completion_tokens"] and r["ttft_sec"] is not None and r["duration_sec"]
+                 and r["duration_sec"] - r["ttft_sec"] > 0.2]
+        durations = [r["duration_sec"] for r in rows if r["duration_sec"] is not None]
+        return dict(calls=len(rows), errors=sum(1 for r in rows if r["error"]), in_flight=inflight,
+                    ttft_p50_sec=pct([r["ttft_sec"] for r in rows], .5), ttft_p90_sec=pct([r["ttft_sec"] for r in rows], .9),
+                    tok_s_p50=round(statistics.median(rates), 1) if rates else None,
+                    call_sec_p50=pct(durations, .5), call_sec_max=round(max(durations), 1) if durations else None,
+                    prompt_tokens=sum(r["prompt_tokens"] or 0 for r in rows),
+                    completion_tokens=sum(r["completion_tokens"] or 0 for r in rows),
+                    reasoning_tokens=sum(r["reasoning_tokens"] or 0 for r in rows),
+                    cached_tokens=sum(r["cached_tokens"] or 0 for r in rows),
+                    length_stops=sum(1 for r in rows if r["finish_reason"] == "length"))
+
+    async def llm_stats(self, ref: str, by_task: bool = False, task: str | None = None) -> LlmStats:
+        run = await self.run_ref(ref)
+        rows = await self.store.llm_calls(run.run_id, task)
+        live = self.relay.live(run.run_id) if self.relay else {"in_flight": 0, "thinking": 0, "tok_s": 0.0, "tasks": {}}
+        inflight = live["in_flight"] if task is None else sum(
+            1 for c in (self.relay.inflight.values() if self.relay else []) if c.run_id == run.run_id and c.task == task)
+        stats = LlmStats(run_id=run.run_id, relay=bool(run.relay_token), tok_s_now=live["tok_s"],
+                         thinking_now=live["thinking"], **self._figures(rows, inflight))
+        if by_task or task:
+            groups: dict[str | None, list[dict]] = {}
+            for r in rows:
+                groups.setdefault(r["task"], []).append(r)
+            for t in live["tasks"]:
+                groups.setdefault(t, [])
+            per_task = []
+            for t, task_rows in groups.items():
+                now_ = live["tasks"].get(t)
+                running = 1 if now_ and now_["phase"] in ("waiting", "thinking", "writing") else 0
+                per_task.append(LlmTask(task=t, **self._figures(task_rows, running),
+                                        now={k: now_[k] for k in ("phase", "elapsed_sec", "ttft_sec", "tokens", "tok_s",
+                                                                  "finish_reason", "error")} if now_ else None))
+            stats.tasks = sorted(per_task, key=lambda x: (x.task is None, x.task or ""))
+        return stats
 
     @staticmethod
     def _hint(s: RunStatus) -> str | None:
@@ -695,6 +829,122 @@ class Bench:
 
     async def cancel(self, ref: str, force: bool = False) -> RunStatus:
         return await self._action(ref, lambda job: self.harbor.cancel(job, force))
+
+    # ------------------------------------------------ index runs: every benchmark, one after the other
+    async def index_run_ref(self, ref: str) -> IndexRun:
+        runs = await self.store.index_runs()
+        if ref == "latest":
+            if not runs:
+                raise BenchError(404, "no index runs yet; start one with start_index_run")
+            return runs[0]
+        for ir in runs:
+            if ir.index_run_id == ref:
+                return ir
+        raise BenchError(404, f"no index run {ref!r}; overview lists the active ones (or pass 'latest')")
+
+    async def start_index_run(self, *, model: str, benchmarks: list[str] | None = None, concurrency: int = 4,
+                              limit: int | None = None) -> IndexRunStatus:
+        m = await self.model_ref(model)
+        if not 1 <= concurrency <= 256:
+            raise BenchError(400, "concurrency must be 1 to 256")
+        info = {b.key: b for b in self.benchmarks()}
+        if benchmarks:
+            keys = [self.benchmark_ref(k).key for k in benchmarks]
+            if problems := [f"{k}: {info[k].problem}" for k in keys if not info[k].prepared]:
+                raise BenchError(409, "not ready: " + " | ".join(problems) + " Leave them out, or prepare them first.")
+        else:
+            keys = [k for k, b in info.items() if b.prepared]
+            if not keys:
+                raise BenchError(409, "no benchmark is prepared on this host; list_benchmarks says how to prepare them")
+        for ir in await self.store.index_runs():
+            if ir.model_id == m.model_id and ir.state == "running":
+                raise BenchError(409, f"model {m.name!r} has an index run going ({ir.index_run_id}); "
+                                      "cancel_index_run first, or wait for it")
+        ir = IndexRun(index_run_id=new_id("idx"), model_id=m.model_id, benchmarks=keys, concurrency=concurrency,
+                      task_limit=limit, state="running", skipped={}, created_at=now(), finished_at=None)
+        await self.store.add_index_run(ir)
+        await self.advance_index_run(ir)
+        return await self.index_run_status(ir.index_run_id)
+
+    async def advance_index_run(self, ir: IndexRun) -> None:
+        """Start the next benchmark once the previous run has ended; called at start and by the app's loop."""
+        if ir.state != "running":
+            return
+        runs = [await self.refresh(r) for r in await self.store.runs_of_index_run(ir.index_run_id)]
+        if any(r.state in ACTIVE for r in runs):
+            return
+        started = {r.benchmark_key for r in runs}
+        for key in ir.benchmarks:
+            if key in started or key in ir.skipped:
+                continue
+            try:
+                await self.start_run(model=ir.model_id, benchmark=key, concurrency=ir.concurrency, limit=ir.task_limit,
+                                     index_run_id=ir.index_run_id)
+                return
+            except BenchError as exc:  # not startable now (set gone, network rule): note it and go on
+                ir.skipped[key] = str(exc)
+                await self.store.update_index_run(ir)
+        ir.state, ir.finished_at = "finished", now()
+        await self.store.update_index_run(ir)
+
+    async def advance_index_runs(self) -> None:
+        for ir in await self.store.index_runs():
+            if ir.state == "running":
+                try:
+                    await self.advance_index_run(ir)
+                except Exception:  # one broken index run must not stop the others
+                    log.exception("index run %s", ir.index_run_id)
+
+    async def _index_status(self, ir: IndexRun) -> IndexRunStatus:
+        model = await self.store.model(ir.model_id)
+        by_key = {r.benchmark_key: await self.refresh(r) for r in await self.store.runs_of_index_run(ir.index_run_id)}
+        items = []
+        for key in ir.benchmarks:
+            r = by_key.get(key)
+            if r is not None:
+                items.append(IndexItem(benchmark=key, title=BY_KEY[key].title, state=r.state, run_id=r.run_id,
+                                       n_tasks=r.n_tasks, finished=r.n_finished, score=r.score))
+            elif key in ir.skipped:
+                items.append(IndexItem(benchmark=key, title=BY_KEY[key].title, state="skipped", note=ir.skipped[key]))
+            else:
+                items.append(IndexItem(benchmark=key, title=BY_KEY[key].title,
+                                       state="cancelled" if ir.state == "cancelled" else "pending"))
+        current = next((i.benchmark for i in items if i.state in ACTIVE), None)
+        status = IndexRunStatus(index_run_id=ir.index_run_id, model=model.name, state=ir.state,
+                                concurrency=ir.concurrency, task_limit=ir.task_limit, items=items, current=current,
+                                done=sum(1 for i in items if i.state in ("finished", "cancelled", "skipped")),
+                                created_at=ir.created_at, finished_at=ir.finished_at)
+        if current:
+            status.hint = f"run_status({by_key[current].run_id}) for the benchmark going now"
+        elif any(i.state == "skipped" for i in items):
+            status.hint = "some benchmarks were skipped: their note says why"
+        return status
+
+    async def index_run_status(self, ref: str = "latest", wait_seconds: float = 0) -> IndexRunStatus:
+        ir = await self.index_run_ref(ref)
+        first = await self._index_status(ir)
+        if wait_seconds <= 0 or first.state != "running":
+            return first
+        key = [(i.state, i.finished) for i in first.items]
+        deadline = time.monotonic() + min(wait_seconds, MAX_WAIT_SEC)
+        current = first
+        while time.monotonic() < deadline:
+            await asyncio.sleep(min(5.0, max(0.1, deadline - time.monotonic())))
+            current = await self._index_status(await self.index_run_ref(ir.index_run_id))
+            if [(i.state, i.finished) for i in current.items] != key or current.state != first.state:
+                return current.model_copy(update={"changed": True})
+        return current.model_copy(update={"changed": False})
+
+    async def cancel_index_run(self, ref: str) -> IndexRunStatus:
+        ir = await self.index_run_ref(ref)
+        if ir.state != "running":
+            raise BenchError(409, f"index run {ir.index_run_id} is {ir.state} already")
+        ir.state, ir.finished_at = "cancelled", now()
+        await self.store.update_index_run(ir)
+        for r in await self.store.runs_of_index_run(ir.index_run_id):
+            if r.state in ACTIVE:
+                await self.cancel(r.run_id)
+        return await self._index_status(ir)
 
     async def retry_errors(self, ref: str) -> list[str]:
         retried = []
@@ -867,4 +1117,6 @@ class Bench:
                                  prepare_with=None if b.prepared else self._prepare_hint(BY_KEY[b.key]).split(" with ")[1].split(" ")[0])
                   for b in self.benchmarks()]
         return Overview(harbor=harbor, benchmarks=briefs, endpoints=await self.store.endpoints(),
-                        models=await self.store.models(), index=index, active_runs=active)
+                        models=await self.store.models(), index=index, active_runs=active,
+                        active_index_runs=[await self._index_status(ir) for ir in await self.store.index_runs()
+                                           if ir.state == "running"])

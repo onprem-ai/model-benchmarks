@@ -89,6 +89,30 @@ class Viewer:
         self.first_read = FIRST_READ_BYTES * 4 if task else FIRST_READ_BYTES
         self.pane_size: dict[str, int] = {}
         self.trajectory_mtime: dict[str, int] = {}
+        self.model_sent: dict[str, tuple[str, int, int]] = {}  # task -> (call, reasoning sent, content sent)
+
+    def model_updates(self, live: dict) -> tuple[dict, dict]:
+        """The run's model figures, and per task its latest call with only the text this viewer has not seen."""
+        per_task = {}
+        for task, info in live["tasks"].items():
+            if self.task is not None and task != self.task:
+                continue
+            call = info["call"]
+            sent_call, sent_r, sent_c = self.model_sent.get(task, ("", 0, 0))
+            out = {k: v for k, v in info.items() if k != "call"}
+            if sent_call != call.call_id:
+                out["reset"] = True
+                sent_r = max(0, call.reasoning_total - len(call.reasoning))
+                sent_c = max(0, call.content_total - len(call.content))
+            new_r, new_c = call.reasoning_total - sent_r, call.content_total - sent_c
+            if new_r:
+                out["reasoning"] = call.reasoning[-new_r:] if new_r <= len(call.reasoning) else call.reasoning
+            if new_c:
+                out["content"] = call.content[-new_c:] if new_c <= len(call.content) else call.content
+            self.model_sent[task] = (call.call_id, call.reasoning_total, call.content_total)
+            per_task[task] = out
+        figures = {k: live[k] for k in ("in_flight", "thinking", "waiting", "tok_s")}
+        return figures, per_task
 
     async def tick(self, harbor, job_id: str) -> dict:
         rollouts = await harbor.rollouts(job_id)
@@ -144,7 +168,10 @@ async def live(ws: WebSocket, run_id: str):
     try:
         while True:
             try:
-                await ws.send_text(json.dumps(await viewer.tick(state.harbor, run.harbor_job_id)))
+                message = await viewer.tick(state.harbor, run.harbor_job_id)
+                if run.relay_token:
+                    message["llm"], message["model"] = viewer.model_updates(state.relay.live(run.run_id))
+                await ws.send_text(json.dumps(message))
                 last_error = None
                 await asyncio.sleep(state.settings.stream_interval_sec)
             except (HarborError, RuntimeError) as exc:

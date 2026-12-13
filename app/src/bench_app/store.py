@@ -4,6 +4,7 @@ A run is one Harbor job of one benchmark for one model; Harbor holds the job's t
 row holds which model and benchmark it was for, and the last state the app saw (so the index shows the
 outcome while harbor serve is down).
 """
+import json
 import os
 import secrets
 from datetime import UTC, datetime
@@ -45,7 +46,37 @@ CREATE TABLE IF NOT EXISTS runs (
     created_at TEXT NOT NULL,
     finished_at TEXT
 );
+CREATE TABLE IF NOT EXISTS llm_calls (
+    call_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    task TEXT,
+    started_at TEXT NOT NULL,
+    ttft_sec REAL,
+    first_content_sec REAL,
+    duration_sec REAL,
+    prompt_tokens INTEGER,
+    completion_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    cached_tokens INTEGER,
+    finish_reason TEXT,
+    status INTEGER,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS llm_calls_run ON llm_calls(run_id, task);
+CREATE TABLE IF NOT EXISTS index_runs (
+    index_run_id TEXT PRIMARY KEY,
+    model_id TEXT NOT NULL REFERENCES models(model_id),
+    benchmarks TEXT NOT NULL,
+    concurrency INTEGER NOT NULL,
+    task_limit INTEGER,
+    state TEXT NOT NULL,
+    skipped TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+);
 """
+# columns added after the first release: (table, column, type)
+MIGRATIONS = [("runs", "relay_token", "TEXT"), ("runs", "index_run_id", "TEXT")]
 
 
 def now() -> str:
@@ -89,6 +120,21 @@ class Run(BaseModel):
     score: float | None = Field(description="sum of the rewards over all tasks of the benchmark; a task without a reward counts 0")
     created_at: str
     finished_at: str | None
+    index_run_id: str | None = Field(default=None, description="the index run this run belongs to, if any")
+    # what the run's agents use as API key for the app's model relay; never returned
+    relay_token: str | None = Field(default=None, exclude=True)
+
+
+class IndexRun(BaseModel):
+    index_run_id: str
+    model_id: str
+    benchmarks: list[str] = Field(description="benchmark keys in the order they run")
+    concurrency: int
+    task_limit: int | None = Field(description="only the first N tasks of each benchmark (a test of the whole index)")
+    state: str = Field(description="running, finished or cancelled")
+    skipped: dict[str, str] = Field(description="benchmark key: why it did not run")
+    created_at: str
+    finished_at: str | None
 
 
 class Store:
@@ -102,6 +148,10 @@ class Store:
         self.keys_dir.mkdir(mode=0o700, exist_ok=True)
         async with aiosqlite.connect(self.db_path) as db:
             await db.executescript(SCHEMA)
+            for table, column, kind in MIGRATIONS:
+                columns = [r[1] for r in await (await db.execute(f"PRAGMA table_info({table})")).fetchall()]
+                if column not in columns:
+                    await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
             await db.commit()
 
     async def _rows(self, query: str, params: tuple = ()) -> list[dict]:
@@ -182,7 +232,39 @@ class Store:
 
     # runs
     async def add_run(self, run: Run) -> None:
-        await self._write("INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", tuple(run.model_dump().values()))
+        fields = {**run.model_dump(), "relay_token": run.relay_token}
+        await self._write(f"INSERT INTO runs ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))})",
+                          tuple(fields.values()))
+
+    # index runs: one benchmark after the other for one model
+    async def add_index_run(self, ir: IndexRun) -> None:
+        await self._write("INSERT INTO index_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          (ir.index_run_id, ir.model_id, json.dumps(ir.benchmarks), ir.concurrency, ir.task_limit,
+                           ir.state, json.dumps(ir.skipped), ir.created_at, ir.finished_at))
+
+    async def index_runs(self) -> list[IndexRun]:
+        rows = await self._rows("SELECT * FROM index_runs ORDER BY created_at DESC")
+        return [IndexRun(**{**r, "benchmarks": json.loads(r["benchmarks"]), "skipped": json.loads(r["skipped"])})
+                for r in rows]
+
+    async def update_index_run(self, ir: IndexRun) -> None:
+        await self._write("UPDATE index_runs SET state = ?, skipped = ?, finished_at = ? WHERE index_run_id = ?",
+                          (ir.state, json.dumps(ir.skipped), ir.finished_at, ir.index_run_id))
+
+    async def runs_of_index_run(self, index_run_id: str) -> list[Run]:
+        rows = await self._rows("SELECT * FROM runs WHERE index_run_id = ? ORDER BY created_at", (index_run_id,))
+        return [Run(**r) for r in rows]
+
+    # model calls through the relay
+    async def add_llm_call(self, row: dict) -> None:
+        await self._write(f"INSERT INTO llm_calls ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                          tuple(row.values()))
+
+    async def llm_calls(self, run_id: str, task: str | None = None) -> list[dict]:
+        if task is None:
+            return await self._rows("SELECT * FROM llm_calls WHERE run_id = ? ORDER BY started_at", (run_id,))
+        return await self._rows("SELECT * FROM llm_calls WHERE run_id = ? AND task = ? ORDER BY started_at",
+                                (run_id, task))
 
     async def runs(self, model_id: str | None = None) -> list[Run]:
         if model_id is None:

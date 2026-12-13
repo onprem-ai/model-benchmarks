@@ -72,7 +72,7 @@ async def client(tmp_path, work):
     task = asyncio.create_task(lifespan())
     await started.wait()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://app") as c:
-        c.app_store = app.state.store
+        c.app_store, c.app_bench = app.state.store, app.state.bench
         yield c
     stop.set()
     await task
@@ -182,7 +182,7 @@ async def test_update_model_keeps_result_values_once_it_has_runs(client):
 async def test_start_run_by_names_sends_the_job_config(client, work):
     mock_harbor()
     await setup_model(client)
-    err, status = await call(client, "start_run", model="model-a", benchmark="ob", concurrency=3, limit=2)
+    err, status = await call(client, "start_run", model="model-a", benchmark="ob", concurrency=3, limit=2, relay=False)
     assert not err, status
     assert status["n_tasks"] == 2 and status["model"] == "model-a" and status["agent"] == "terminus-2"
     submit = next(c for c in respx.calls if c.request.url.path == "/jobs/submit")
