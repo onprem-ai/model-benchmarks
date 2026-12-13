@@ -6,7 +6,7 @@ have to be the same model for every profile ever compared, kept and recorded wit
 | Benchmark id | Tasks | What it measures | Grading | State |
 |---|---|---|---|---|
 | `spreadsheetbench-verified150/1.0.0` | 150 of SpreadsheetBench Verified (400) | editing real `.xlsx` files: formulas, restructuring, cleanup | result cells against the answer file, after LibreOffice recalculates | Harbor task set pinned, list fixed |
-| `officeqa-pro133/1.0.0` | 133: OfficeQA Pro, the `hard` tasks of OfficeQA Full | finding and combining figures in 697 U.S. Treasury Bulletins (89,000 pages) with shell and file tools | OfficeQA's `reward.py`, exact match after normalization (0.0 %); 0.1, 1 and 5 % in `details.json` | list fixed; corpus image built per operator (Licenses and access) |
+| `officeqa-pro133/1.0.0` | 133: OfficeQA Pro, the `hard` tasks of OfficeQA Full | finding and combining figures in 697 U.S. Treasury Bulletins (89,000 pages) with shell and file tools | OfficeQA's `reward.py`, exact match after normalization (0.0 %); 0.1, 1 and 5 % in `details.json` | list fixed; corpus image built per operator (Licenses and access); reference solutions pass 133 of 133 |
 | `legalbench-rag100/1.0.0` | 100 of 6,889, 25 per corpus | finding and citing the passages of a contract corpus that answer a question | F1 of precision and recall of the cited characters; both in `details.json` | adapter `adapters/legalbench_rag.py`; reference solutions pass 100 of 100 |
 | `officebench100/1.0.0` | 100 of 300: 34, 33, 33 with one, two, three apps | multi-step work across Word, Excel, PDF, email and calendar with the benchmark's app tools | the benchmark's own checks, all must pass (1 or 0) | adapter `adapters/officebench.py`; no reference solutions exist (Check without reference solutions) |
 
@@ -49,7 +49,8 @@ Everything comes from the pins of `pins.env`; nothing is pushed anywhere:
   the dataset says 0.01) and `tests/tolerances.py`, which records the 0.0, 0.1, 1 and 5 % scores.
 - OfficeQA corpus image (`images/officeqa-corpus/`): the 697 parsed text files at the pinned dataset
   revision, downloaded with the operator's own Hugging Face token, as `/app/corpus/` with `index.txt`.
-  An image built before is given as `OFFICEQA_CORPUS_IMAGE=<name>@sha256:<digest>` instead.
+  An image built before is given as `OFFICEQA_CORPUS_IMAGE` instead: `<name>@sha256:<digest>` from a
+  private registry, or the local `officeqa-corpus:<tag>` an earlier run built.
 - LegalBench-RAG: the authors' data download (90 MB), checked file by file against
   `legalbench-rag-data.sha256` (the download has no version, the file list pins it); the corpus image
   (`images/legalbench-rag/`: the 714 documents read-only at `/corpus` and the `cite` tool); one task
