@@ -158,7 +158,7 @@ def build_tools(bench: "callable") -> FastMCP:
     async def start_run(
         model: Annotated[str, Field(description="model name or id")],
         benchmark: Annotated[str, Field(description="benchmark key: tb, swep, aider, ssb, ob, lbr, oqa")],
-        concurrency: Annotated[int, Field(ge=1, le=256, description="tasks at once; set_concurrency changes it later")] = 4,
+        concurrency: Annotated[int, Field(ge=1, le=256, description="tasks at once; set_concurrency changes it later")] = 12,
         limit: Annotated[int | None, Field(gt=0, description="only the first N tasks (a quick test run)")] = None,
         tasks: Annotated[list[str] | None, Field(description="only these task ids")] = None,
         agent: Annotated[Literal["oracle", "nop"] | None, Field(description="check the task set without a model: oracle runs the reference solutions (OfficeBench has none), nop does nothing")] = None,
@@ -173,7 +173,7 @@ def build_tools(bench: "callable") -> FastMCP:
     async def start_index_run(
         model: Annotated[str, Field(description="model name or id")],
         benchmarks: Annotated[list[str] | None, Field(description="benchmark keys in run order; default: every prepared benchmark of the index")] = None,
-        concurrency: Annotated[int, Field(ge=1, le=256, description="tasks at once in each run")] = 4,
+        concurrency: Annotated[int, Field(ge=1, le=256, description="tasks at once in each run")] = 12,
         limit: Annotated[int | None, Field(gt=0, description="only the first N tasks of each benchmark (a test of the whole index)")] = None,
     ) -> IndexRunStatus:
         """Runs the whole index for a model: one benchmark after the other, each as its own run. The app starts the

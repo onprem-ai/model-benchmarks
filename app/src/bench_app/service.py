@@ -630,7 +630,7 @@ class Bench:
         rows = [self._row(attempts[0], len(attempts)) for _, attempts in sorted(self._latest_attempts(rollouts).items())]
         return await self._store_figures(run, job, rows), job, rows
 
-    async def start_run(self, *, model: str, benchmark: str, concurrency: int = 4, tasks: list[str] | None = None,
+    async def start_run(self, *, model: str, benchmark: str, concurrency: int = 12, tasks: list[str] | None = None,
                         limit: int | None = None, agent: AgentKind | None = None, relay: bool = True,
                         index_run_id: str | None = None) -> RunStatus:
         m = await self.model_ref(model)
@@ -852,7 +852,7 @@ class Bench:
                 return ir
         raise BenchError(404, f"no index run {ref!r}; overview lists the active ones (or pass 'latest')")
 
-    async def start_index_run(self, *, model: str, benchmarks: list[str] | None = None, concurrency: int = 4,
+    async def start_index_run(self, *, model: str, benchmarks: list[str] | None = None, concurrency: int = 12,
                               limit: int | None = None) -> IndexRunStatus:
         m = await self.model_ref(model)
         if not 1 <= concurrency <= 256:

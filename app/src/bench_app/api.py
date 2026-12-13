@@ -113,7 +113,7 @@ async def check_model(model_id: str, request: Request) -> ModelCheck:
 class RunCreate(BaseModel):
     model_id: str
     benchmark_key: str
-    concurrency: int = Field(default=4, ge=1, le=256)
+    concurrency: int = Field(default=12, ge=1, le=256)
     agent: AgentKind | None = None
     tasks: list[str] | None = None
     limit: int | None = Field(default=None, gt=0)
@@ -201,7 +201,7 @@ async def llm_stats(run_id: str, request: Request, by_task: bool = False) -> Llm
 class IndexRunCreate(BaseModel):
     model_id: str
     benchmarks: list[str] | None = Field(default=None, description="default: every prepared benchmark")
-    concurrency: int = Field(default=4, ge=1, le=256)
+    concurrency: int = Field(default=12, ge=1, le=256)
     limit: int | None = Field(default=None, gt=0)
 
 

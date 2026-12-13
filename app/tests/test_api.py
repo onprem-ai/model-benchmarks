@@ -115,7 +115,7 @@ async def test_tools_are_typed_and_documented(client):
     assert {"overview", "add_endpoint", "add_model", "check_model", "start_run", "run_status", "set_concurrency",
             "list_tasks", "task_detail", "task_steps", "read_task_file", "peek_task", "retry_errors"} <= set(tools)
     props = tools["start_run"]["inputSchema"]["properties"]
-    assert props["concurrency"]["description"] and props["concurrency"]["default"] == 4
+    assert props["concurrency"]["description"] and props["concurrency"]["default"] == 12
     assert "outputSchema" in tools["run_status"]
 
 

@@ -120,7 +120,7 @@ async function showIndex() {
 
 async function startRun(modelId, benchKey) {
   const b = benchmarks.find((x) => x.key === benchKey);
-  const answer = prompt(`Start ${b.title}. Tasks at once (you can change it while it runs):`, "4");
+  const answer = prompt(`Start ${b.title}. Tasks at once (you can change it while it runs):`, "12");
   if (answer === null) return;
   const concurrency = parseInt(answer, 10);
   if (!(concurrency >= 1)) { toast("Tasks at once must be 1 or more.", true); return; }
@@ -133,7 +133,7 @@ async function startRun(modelId, benchKey) {
 async function startIndexRun(modelId, name) {
   const ready = benchmarks.filter((b) => b.prepared).map((b) => b.key);
   const answer = prompt(`Run the whole index for ${name}: ${ready.join(", ")}, one after the other.\n` +
-    "Tasks at once (each run). Add a second number to run only the first N tasks of each (a test), e.g. \"4 3\":", "4");
+    "Tasks at once (each run). Add a second number to run only the first N tasks of each (a test), e.g. \"12 3\":", "12");
   if (answer === null) return;
   const [conc, lim] = answer.trim().split(/\s+/).map((v) => parseInt(v, 10));
   if (!(conc >= 1)) { toast("Tasks at once must be 1 or more.", true); return; }
