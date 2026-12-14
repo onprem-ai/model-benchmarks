@@ -395,22 +395,28 @@ function showThroughput() {
     tip.style.left = `${Math.min(x + 16, box.width - tip.offsetWidth)}px`; tip.style.top = `${y + 18}px`;
   });
   el("tp-tl").addEventListener("mouseleave", () => (el("tp-tl-tip").style.display = "none"));
-  // The big numbers move like a rev counter: each glides towards its (already averaged) value with a time
-  // constant of about a second instead of jumping with every message.
-  const GLIDE_SEC = 0.9;
-  const dials = { "tp-now": { shown: 0, target: 0 }, "tp-pf": { shown: 0, target: 0 } };
+  // The big numbers behave like the peak marker of a level meter: a number rises to a new peak, rests there
+  // for HOLD_SEC, then drops to the current level; changes within BAND are ignored, so it stands still between.
+  const GLIDE_SEC = 0.35, HOLD_SEC = 2, BAND = 0.05;
+  const dials = { "tp-now": { shown: 0, target: 0, goal: 0, hold: 0 }, "tp-pf": { shown: 0, target: 0, goal: 0, hold: 0 } };
   let lastFrame = null;
   const ease = (ts) => {
     const dt = lastFrame == null ? 0.016 : Math.min(0.1, (ts - lastFrame) / 1000);
     lastFrame = ts;
     let moving = false;
     for (const [id, dial] of Object.entries(dials)) {
-      dial.shown += (dial.target - dial.shown) * (1 - Math.exp(-dt / GLIDE_SEC));
-      if (Math.abs(dial.target - dial.shown) < 0.5) dial.shown = dial.target; else moving = true;
+      const band = Math.max(2, BAND * dial.goal);
+      if (dial.target > dial.goal + band) { dial.goal = dial.target; dial.hold = ts + HOLD_SEC * 1000; }  // a new peak
+      else if (dial.target < dial.goal - band) {
+        if (ts >= dial.hold) { dial.goal = dial.target; dial.hold = ts + HOLD_SEC * 1000; }  // rested: drop, rest again
+        else moving = true;  // still resting on the peak
+      }
+      dial.shown += (dial.goal - dial.shown) * (1 - Math.exp(-dt / GLIDE_SEC));
+      if (Math.abs(dial.goal - dial.shown) < 0.5) dial.shown = dial.goal; else moving = true;
       const node = el(id);
       if (!node) { raf = null; return; }
       node.textContent = String(Math.round(dial.shown));  // large: no thousands separator
-      node.classList.toggle("idle", dial.target === 0 && dial.shown < 0.5);
+      node.classList.toggle("idle", dial.goal === 0 && dial.shown < 0.5);
     }
     if (moving) raf = requestAnimationFrame(ease); else { raf = null; lastFrame = null; }
   };
