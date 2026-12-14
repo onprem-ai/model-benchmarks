@@ -193,11 +193,11 @@ function showThroughput() {
       </div>
       <div class="panel pr-charts"><canvas id="pr-speed" height="225"></canvas><canvas id="pr-ttft" height="185" style="margin-top:10px"></canvas></div>
     </div>
-    <h2>Agents: where the tokens go</h2>
+    <h2>Requests: where the tokens go</h2>
     <div class="panel tl-wrap"><canvas id="tp-tl" height="60"></canvas><div class="tl-tip" id="tp-tl-tip"></div></div>
     <div class="tl-legend"><span><i style="background:#f5b74e"></i>time to first token</span>
       <span><i style="background:#b38cff"></i>thinking</span><span><i style="background:#5aa9ff"></i>writing (answer, tool calls)</span>
-      <span>brighter: more tokens in that second</span><span>blank: no model call (the agent runs commands or waits)</span></div>
+      <span>brighter: more tokens in that second</span><span>blank: no request in that lane</span></div>
     <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
     <p class="muted" id="tp-state" style="font-size:12px"></p></div>`;
   const el = (id) => document.getElementById(id);
@@ -301,33 +301,7 @@ function showThroughput() {
   el("pr-info-btn").addEventListener("click", () => el("pr-info").showModal());
   el("pr-info").addEventListener("click", (e) => { if (e.target.id === "pr-info") e.target.close(); });  // click outside
   const TL = { p: [245, 183, 78], t: [179, 140, 255], w: [90, 169, 255] }, ROW = 13, HEAD = 18, LEFT = 28, AXIS = 18;
-  // Slots, not names: an agent keeps its slot; a slot whose agent made no model call for FREE_AFTER seconds takes
-  // the next new agent (to the right of the old one's last call). The chart cannot know that a task ended.
-  const FREE_AFTER = 60;
-  const slotsByRun = new Map();  // run_id -> [[task, ...], ...]
-  const span = (r) => {
-    let a = -1, b = -1;
-    for (let i = 0; i < r.phases.length; i++) if (r.phases[i] !== ".") { if (a < 0) a = i; b = i; }
-    return [a, b];
-  };
-  const assignSlots = (runId, rows) => {
-    const n = rows[0].phases.length, byTask = new Map(rows.map((r) => [r.task ?? "", r]));
-    const slots = (slotsByRun.get(runId) || []).map((keys) => keys.filter((k) => byTask.has(k)));
-    const placed = new Set(slots.flat());
-    const fresh = rows.filter((r) => !placed.has(r.task ?? "")).sort((x, y) => span(x)[0] - span(y)[0]);
-    for (const r of fresh) {
-      const [first] = span(r);
-      const free = slots.findIndex((keys) => keys.every((k) => {
-        const last = span(byTask.get(k))[1];
-        return last <= n - 1 - FREE_AFTER && last < first;
-      }));
-      if (free >= 0) slots[free].push(r.task ?? ""); else slots.push([r.task ?? ""]);
-    }
-    while (slots.length && !slots[slots.length - 1].length) slots.pop();
-    slotsByRun.set(runId, slots);
-    return slots.map((keys) => keys.map((k) => byTask.get(k)));
-  };
-  const drawTimeline = () => {  // one slot per agent at a time, one column per second; groups per run
+  const drawTimeline = () => {  // one row per lane of calls (the relay packs them), one column per second; groups per run
     const c = el("tp-tl");
     if (!c) return;
     const groups = [];
@@ -335,8 +309,7 @@ function showThroughput() {
       const g = groups[groups.length - 1];
       if (g && g.run_id === r.run_id) g.rows.push(r); else groups.push({ run_id: r.run_id, label: `${r.model ?? ""} · ${r.benchmark ?? ""}`, rows: [r] });
     }
-    for (const id of [...slotsByRun.keys()]) if (!groups.some((x) => x.run_id === id)) slotsByRun.delete(id);
-    for (const grp of groups) grp.slots = assignSlots(grp.run_id, grp.rows);
+    for (const grp of groups) grp.slots = grp.rows.map((r) => [r]);
     const n = timeline.length ? timeline[0].phases.length : 300;
     const h = Math.max(60, groups.length * HEAD + groups.reduce((sum, x) => sum + x.slots.length, 0) * ROW + AXIS + 4);
     const dpr = window.devicePixelRatio || 1, w = c.clientWidth;
@@ -390,7 +363,8 @@ function showThroughput() {
     if (!slot || i < 0 || i >= tlLayout.n) { tip.style.display = "none"; return; }
     const r = slot.rows.find((row) => row.phases[i] !== ".") || slot.rows[slot.rows.length - 1];
     const ph = { ".": "no model call", p: "time to first token", t: "thinking", w: "writing" }[r.phases[i]];
-    tip.textContent = `${r.task ?? "(not attributed)"} · ${tlLayout.n - 1 - i} s ago · ${ph}` + (r.tokens[i] ? ` · ${r.tokens[i]} tok` : "");
+    const call = [...r.tasks].reverse().find((c) => c.at <= i);
+    tip.textContent = `${(call && call.task) ?? "(task not known)"} · ${tlLayout.n - 1 - i} s ago · ${ph}` + (r.tokens[i] ? ` · ${r.tokens[i]} tok` : "");
     tip.style.display = "block";
     tip.style.left = `${Math.min(x + 16, box.width - tip.offsetWidth)}px`; tip.style.top = `${y + 18}px`;
   });

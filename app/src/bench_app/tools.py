@@ -201,7 +201,7 @@ def build_tools(bench: "callable") -> FastMCP:
     async def throughput(
         history_seconds: Annotated[int, Field(ge=0, le=600, description="also tokens per second for each of the last N seconds; 0: none")] = 0,
         wait_seconds: Annotated[float, Field(ge=0, le=300, description="wait up to this long until tokens start or stop flowing; 0: answer at once")] = 0,
-        timeline_seconds: Annotated[int, Field(ge=0, le=600, description="also per agent (run and task) and second what its model calls do: prefill, thinking, writing, with tokens; 0: none")] = 0,
+        timeline_seconds: Annotated[int, Field(ge=0, le=600, description="also per lane of concurrent calls and second what the calls do: prefill, thinking, writing, with tokens and tasks; 0: none")] = 0,
         calls_seconds: Annotated[int, Field(ge=0, le=600, description="also each call that ended in the last N seconds: decode tok/s, TTFT, tokens; 0: none")] = 0,
     ) -> Throughput:
         """Output tokens per second of all runs together, now (3 s) and steadier (10 s), the peak of the last 10

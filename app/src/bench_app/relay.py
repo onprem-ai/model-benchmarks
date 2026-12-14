@@ -138,16 +138,25 @@ def _norm(text: str) -> str:
 
 
 class Timeline:
-    """Per agent (run, task) and second: what its model calls do, for the last ten minutes. The phase of a second
+    """Per lane and second: what the model calls do, for the last ten minutes. A call takes the lowest lane of
+    its run that holds no call in flight, so the lanes busy at a moment are the calls in flight then, whichever
+    agent sent them (and whether or not the call could be matched to a task). The phase of a second
     comes from the call's own times (prefill: sent until the first token; thinking: until the first answer token;
     writing: until the end), the intensity from the tokens that arrived in it (estimated from the text)."""
 
     def __init__(self):
-        self.calls: dict[tuple[str, str | None], deque] = {}
-        self.tokens: deque[tuple[int, dict[tuple[str, str | None], float]]] = deque()
+        self.calls: dict[tuple[str, int], deque] = {}
+        self.tokens: deque[tuple[int, dict[tuple[str, int], float]]] = deque()
+        self.lanes: dict[str, list["Call"]] = {}  # run -> the latest call of each lane
 
     def add_call(self, call: "Call") -> None:
-        self.calls.setdefault((call.run_id, call.task), deque()).append(call)
+        lanes = self.lanes.setdefault(call.run_id, [])
+        call.lane = next((i for i, c in enumerate(lanes) if c.ended is not None), len(lanes))
+        if call.lane == len(lanes):
+            lanes.append(call)
+        else:
+            lanes[call.lane] = call
+        self.calls.setdefault((call.run_id, call.lane), deque()).append(call)
 
     def add_tokens(self, call: "Call", n: float, now: float) -> None:
         sec = int(now)
@@ -156,13 +165,13 @@ class Timeline:
             while self.tokens and self.tokens[0][0] < sec - HISTORY_SEC:
                 self.tokens.popleft()
         per = self.tokens[-1][1]
-        key = (call.run_id, call.task)
+        key = (call.run_id, call.lane)
         per[key] = per.get(key, 0.0) + n
 
     def rows(self, seconds: int, now: float | None = None) -> list[dict]:
-        """One row per agent with a call in the last `seconds`: phases (one character per second, oldest first:
-        '.' no call, 'p' prefill, 't' thinking, 'w' writing) and output tokens per second; the last second is
-        the one filling now."""
+        """One row per lane with a call in the last `seconds`: phases (one character per second, oldest first:
+        '.' no call, 'p' prefill, 't' thinking, 'w' writing), output tokens per second, and the calls' tasks as
+        [index of the call's first second, task]; the last second is the one filling now."""
         now = time.monotonic() if now is None else now
         end = int(now) + 1
         start = end - seconds
@@ -180,11 +189,12 @@ class Timeline:
             if not calls:
                 del self.calls[key]
                 continue
-            phases = ["."] * seconds
+            phases, tasks = ["."] * seconds, []
             for c in calls:
                 stop = c.ended if c.ended is not None else now
                 if stop < start:
                     continue
+                tasks.append({"at": max(int(c.started), start) - start, "task": c.task})
                 marks = (("p", c.started, c.first_token or stop), ("t", c.first_token, c.first_content or stop),
                          ("w", c.first_content, stop))
                 for mark, a, b in marks:
@@ -193,9 +203,9 @@ class Timeline:
                     for sec in range(max(int(a), start), min(int(b), end - 1) + 1):
                         phases[sec - start] = mark
             if any(p != "." for p in phases):
-                out.append({"run_id": key[0], "task": key[1], "phases": "".join(phases),
-                            "tokens": tokens.get(key, [0] * seconds)})
-        out.sort(key=lambda r: (r["run_id"], r["task"] or ""))
+                out.append({"run_id": key[0], "lane": key[1], "phases": "".join(phases),
+                            "tokens": tokens.get(key, [0] * seconds), "tasks": tasks})
+        out.sort(key=lambda r: (r["run_id"], r["lane"]))
         return out
 
     def speeds(self, seconds: int, now: float | None = None) -> list[dict]:
@@ -226,6 +236,7 @@ class Call:
     first_token: float | None = None
     first_content: float | None = None
     ended: float | None = None
+    lane: int = 0                   # the timeline's lane of this call (Timeline.add_call)
     chunks: int = 0                 # streamed pieces
     prompt_chars: int = 0           # size of the request's messages and tools (JSON): the prefill estimate
     prefill_metered: float = 0.0    # prompt tokens estimated at the first token; the usage settles them

@@ -15,10 +15,26 @@ def test_timeline_shows_per_second_what_an_agents_calls_do():
     tl.add_tokens(call, 3.2, 993.5)
     tl.add_tokens(call, 4.9, 996.1)
     [row] = tl.rows(15, now=1000.5)  # seconds 986 .. 1000
-    assert row["run_id"] == "run-a" and row["task"] == "t1"
+    assert row["run_id"] == "run-a" and row["lane"] == 0 and row["tasks"] == [{"at": 4, "task": "t1"}]
     assert row["phases"] == "....pptttwww..."  # prefill 990-991, thinking 992-994, writing 995-997
     assert row["tokens"][993 - 986] == 3 and row["tokens"][996 - 986] == 5 and sum(row["tokens"]) == 8
     assert tl.rows(15, now=2000.0) == []  # long gone
+
+
+def test_timeline_lanes_are_the_calls_in_flight_whoever_sent_them():
+    tl = Timeline()
+    a = Call(call_id="a", run_id="r", task=None, started=100.0, started_at="", first_token=101.0)
+    b = Call(call_id="b", run_id="r", task=None, started=100.5, started_at="", first_token=101.0)
+    tl.add_call(a), tl.add_call(b)  # both unmatched and in flight: two lanes, not one row
+    assert (a.lane, b.lane) == (0, 1)
+    a.ended = 103.0
+    c = Call(call_id="c", run_id="r", task="t9", started=104.0, started_at="")
+    tl.add_call(c)  # takes the lane a left
+    assert c.lane == 0
+    rows = tl.rows(8, now=105.5)  # seconds 98 .. 105
+    assert [r["lane"] for r in rows] == [0, 1]
+    assert rows[0]["phases"] == "..pttt" + "pp" and rows[1]["phases"] == "..pttttt"
+    assert rows[0]["tasks"] == [{"at": 2, "task": None}, {"at": 6, "task": "t9"}]
 
 
 def test_meter_spreads_tokens_over_a_past_interval():

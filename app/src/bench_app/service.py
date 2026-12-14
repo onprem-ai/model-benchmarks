@@ -169,11 +169,19 @@ class RunThroughput(BaseModel):
     in_flight: int
 
 
+class LaneCall(BaseModel):
+    at: int = Field(description="index of the call's first second in the row")
+    task: str | None = Field(description="none: the call was not matched to a task")
+
+
 class TimelineRow(BaseModel):
+    """One lane of model calls: a call takes the lowest lane of its run without a call in flight, so the lanes
+    busy in a second are the calls in flight then."""
     run_id: str
     model: str | None
     benchmark: str | None
-    task: str | None = Field(description="none: calls not matched to a task")
+    lane: int
+    tasks: list[LaneCall] = Field(description="the lane's calls in this window, in order, with their tasks")
     phases: str = Field(description="one character per second, oldest first: '.' no model call (the agent works or "
                                     "waits), 'p' prefill (sent, no token yet), 't' thinking, 'w' writing the answer")
     tokens: list[int] = Field(description="output tokens per second (estimated while streaming)")
@@ -224,7 +232,7 @@ class Throughput(BaseModel):
     waiting: int = Field(description="calls in flight without a first token yet (queued or in prefill)")
     runs: list[RunThroughput] = Field(description="runs with tokens in the last 10 s or calls in flight, busiest first")
     history: list[float] = Field(description="tokens per second, one value per second, oldest first (history_seconds)")
-    timeline: list[TimelineRow] = Field(default_factory=list, description="per agent and second (timeline_seconds)")
+    timeline: list[TimelineRow] = Field(default_factory=list, description="per lane of calls and second (timeline_seconds)")
     per_request: PerRequest = Field(description="what one user would feel: speed and TTFT per call, last 60 s")
     calls: list[CallSpeed] = Field(default_factory=list, description="each finished call (calls_seconds), oldest first")
     changed: bool | None = Field(default=None, description="with wait_seconds: whether tokens started or stopped flowing")
