@@ -108,6 +108,16 @@ class Model(BaseModel):
     created_at: str
 
 
+def run_outcome(state: str, finished: int, errors: int) -> str | None:
+    """How an ended run went: failed (every finished task ended in an error: no result), errors (some did) or
+    ok. None while it runs."""
+    if state not in ("finished", "cancelled"):
+        return None
+    if finished and errors >= finished:
+        return "failed"
+    return "errors" if errors else "ok"
+
+
 class Run(BaseModel):
     run_id: str
     model_id: str
@@ -131,6 +141,12 @@ class Run(BaseModel):
     @property
     def partial(self) -> bool:
         return self.n_benchmark_tasks is not None and self.n_tasks < self.n_benchmark_tasks
+
+    @computed_field(description="an ended run: ok, errors (some tasks ended in an error) or failed (every finished "
+                                "task did: the score is no result); none while it runs")
+    @property
+    def outcome(self) -> str | None:
+        return run_outcome(self.state, self.n_finished, self.n_errors)
 
 
 class IndexRun(BaseModel):
@@ -240,7 +256,7 @@ class Store:
 
     # runs
     async def add_run(self, run: Run) -> None:
-        fields = {**run.model_dump(exclude={"partial"}), "relay_token": run.relay_token}
+        fields = {**run.model_dump(exclude={"partial", "outcome"}), "relay_token": run.relay_token}
         await self._write(f"INSERT INTO runs ({', '.join(fields)}) VALUES ({', '.join('?' * len(fields))})",
                           tuple(fields.values()))
 

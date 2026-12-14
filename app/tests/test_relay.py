@@ -5,7 +5,25 @@ import httpx
 import respx
 
 from bench_app.relay import Meter
+from bench_app.service import TaskRow
+from bench_app.store import run_outcome
 from test_api import HARBOR, JOB, call, client, job, mock_harbor, setup_model, work  # noqa: F401 (fixtures)
+
+
+def test_a_run_whose_tasks_all_failed_is_failed_not_finished():
+    assert run_outcome("finished", 150, 150) == "failed"
+    assert run_outcome("finished", 150, 9) == "errors"
+    assert run_outcome("finished", 150, 0) == "ok"
+    assert run_outcome("cancelled", 0, 0) == "ok" and run_outcome("running", 3, 3) is None
+
+
+def test_a_task_says_how_it_ended():
+    row = dict(task="t", rollout_id="1", phase=None, attempts=1, started_at=None, finished_at=None)
+    assert TaskRow(**row, state="finished", reward=None, error_type="RuntimeError").outcome == "error"
+    assert TaskRow(**row, state="finished", reward=1.0, error_type=None).outcome == "solved"
+    assert TaskRow(**row, state="finished", reward=0.5, error_type=None).outcome == "partial"
+    assert TaskRow(**row, state="finished", reward=0.0, error_type=None).outcome == "unsolved"
+    assert TaskRow(**row, state="running", reward=None, error_type=None).outcome == "running"
 
 
 def test_meter_counts_tokens_per_second_over_all_runs():

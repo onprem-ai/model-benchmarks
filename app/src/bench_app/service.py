@@ -14,13 +14,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 from bench_app.benchmarks import (BENCHMARKS, BY_KEY, AgentKind, Benchmark, ModelSettings, TaskSetMissing, agent_networks,
                                   job_config, task_names)
 from bench_app.config import Settings
 from bench_app.harbor import Harbor, HarborError
-from bench_app.store import Endpoint, IndexRun, Model, Run, Store, new_id, now
+from bench_app.store import Endpoint, IndexRun, Model, Run, Store, new_id, now, run_outcome
 
 ACTIVE = {"queued", "running", "paused", "cancelling"}
 MAX_WAIT_SEC = 300
@@ -109,6 +109,17 @@ class TaskRow(BaseModel):
     finished_at: str | None
     duration_sec: float | None = None
 
+    @computed_field(description="solved (reward 1), partial, unsolved, error (no answer judged), else the state")
+    @property
+    def outcome(self) -> str:
+        if self.state != "finished":
+            return self.state
+        if self.error_type:
+            return "error"
+        if self.reward is not None and self.reward >= 1:
+            return "solved"
+        return "partial" if self.reward else "unsolved"
+
 
 class LlmFigures(BaseModel):
     """Model calls through the relay. tok_s: output tokens per second of one call after its first token."""
@@ -192,6 +203,8 @@ class RunStatus(BaseModel):
     running: int
     finished: int
     errors: int = Field(description="finished tasks whose latest attempt ended in an error (no answer judged)")
+    outcome: str | None = Field(default=None, description="an ended run: ok, errors or failed (every finished task "
+                                                          "ended in an error: the score is no result)")
     solved: int = Field(description="finished tasks with reward 1")
     score: float | None = Field(description="solved share of all tasks: the index figure (unfinished counts 0)")
     score_of_finished: float | None = Field(description="mean reward of the finished tasks: where the score is heading")
@@ -782,6 +795,7 @@ class Bench:
             score_of_finished=round(sum(r.reward or 0 for r in finished) / len(finished), 4) if finished else None,
             error_types=errors, running_tasks=running[:20], recent=recent, elapsed_sec=_age(job.get("started_at")),
             eta_sec=round(eta) if eta else None)
+        status.outcome = run_outcome(status.state, status.finished, status.errors)
         status.hint = self._hint(status)
         if status.partial and status.hint is None:
             status.hint = (f"a test run over {run.n_tasks} of {run.n_benchmark_tasks} tasks: its score is not an index "
@@ -866,6 +880,10 @@ class Bench:
 
     @staticmethod
     def _hint(s: RunStatus) -> str | None:
+        if s.outcome == "failed":
+            worst = max(s.error_types, key=s.error_types.get) if s.error_types else "an error"
+            return (f"every finished task ended in an error ({worst}), so the score is no result. Usually the setup "
+                    "is the cause, not the model: task_detail shows the exception; retry_errors once it is fixed")
         if s.finished and s.errors / s.finished > 0.3:
             worst = max(s.error_types, key=s.error_types.get)
             return (f"{s.errors} of {s.finished} finished tasks ended in an error (mostly {worst}): look at one with "
@@ -1178,7 +1196,7 @@ class Bench:
                 cells.append(IndexCell(benchmark_key=b.key, run=latest, n_runs=len(mine), n_checks=checks,
                                        n_tests=len(tests), latest_test=tests[0] if tests else None))
             rows.append(IndexRow(model=model, cells=cells,
-                                 complete=sum(1 for c in cells if c.run and c.run.state == "finished")))
+                                 complete=sum(1 for c in cells if c.run and c.run.state == "finished" and c.run.outcome != "failed")))
         return rows
 
     async def overview(self) -> Overview:

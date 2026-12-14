@@ -45,11 +45,13 @@ tr:hover td { background: rgba(255,255,255,.015); }
 .cell .meta { font-size: 11px; color: var(--muted); }
 .cell button { margin-top: 4px; }
 .cell.empty .score { color: var(--line); }
+.cell .score.bad { color: var(--bad); font-size: 14px; }
 .bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 6px auto 0; width: 90px; }
 .bar > span { display: block; height: 100%; background: var(--run); }
 .state { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; border: 1px solid currentColor; }
 .state.finished { color: var(--good); } .state.running, .state.queued { color: var(--run); }
-.state.paused { color: var(--warn); } .state.cancelled, .state.cancelling, .state.error { color: var(--bad); }
+.state.paused { color: var(--warn); } .state.muted-state { color: var(--muted); }
+.kpi.bad { border-color: var(--bad); } .kpi.bad b { color: var(--bad); } .state.cancelled, .state.cancelling, .state.error { color: var(--bad); }
 button, .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 13px; cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--accent); }
 button:disabled { opacity: .45; cursor: not-allowed; }

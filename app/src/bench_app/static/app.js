@@ -12,7 +12,15 @@ const pct = (v) => (v === null || v === undefined ? "–" : (100 * v).toFixed(1)
 const ACTIVE = new Set(["queued", "running", "paused", "cancelling"]);
 // A test run covers part of a benchmark (limit or tasks): "test done", never "finished" as if the benchmark were.
 const runLabel = (r) => (r.partial ? (r.state === "finished" ? "test done" : `test ${r.state}`) : r.state);
-const runBadge = (r) => `<span class="state ${esc(r.state)}">${esc(runLabel(r))}</span>`;
+// An ended run says how it went: red when every task failed (no result), amber with some errors.
+const runBadge = (r) => {
+  if (r.outcome === "failed") return `<span class="state error" title="every finished task ended in an error: no result">${r.partial ? "test failed" : "failed"}</span>`;
+  const label = esc(runLabel(r)) + (r.outcome === "errors" ? ` · ${r.n_errors} err` : "");
+  return `<span class="state ${esc(r.outcome === "errors" ? "paused" : r.state)}">${label}</span>`;
+};
+const scoreText = (r) => (r.outcome === "failed" ? "no result" : pct(r.score));
+const TASK_CLASS = { solved: "finished", partial: "paused", unsolved: "muted-state", error: "error" };
+const taskBadge = (t) => `<span class="state ${esc(TASK_CLASS[t.outcome] || t.state)}">${esc(t.outcome || t.state)}</span>`;
 const ofTasks = (r) => `${r.n_finished}/${r.n_tasks}${r.partial ? ` <span class="muted">of ${r.n_benchmark_tasks}</span>` : ""}`;
 
 function toast(message, bad = false) {
@@ -81,8 +89,8 @@ async function showIndex() {
       anyActive ||= active;
       const done = run.n_tasks ? (100 * run.n_finished) / run.n_tasks : 0;
       html += `<td class="cell"><a href="#/run/${esc(run.run_id)}" style="color:inherit">
-        <div class="score">${pct(run.score)}</div>
-        <div class="meta">${runBadge(run)} ${run.n_finished}/${run.n_tasks}${run.n_errors ? ` · ${run.n_errors} err` : ""}</div>
+        <div class="score${run.outcome === "failed" ? " bad" : ""}">${scoreText(run)}</div>
+        <div class="meta">${runBadge(run)} ${run.n_finished}/${run.n_tasks}${run.n_errors && run.outcome !== "errors" ? ` · ${run.n_errors} err` : ""}</div>
         ${active ? `<div class="bar"><span style="width:${done.toFixed(1)}%"></span></div>` : ""}</a>
         ${active ? "" : `<button class="small" data-start="${esc(row.model.model_id)}" data-bench="${esc(b.key)}">Run again</button>`}
         </td>`;
@@ -246,7 +254,7 @@ async function showRuns() {
     const b = benchmarks.find((x) => x.key === r.benchmark_key);
     html += `<tr><td class="mono"><a href="#/run/${esc(r.run_id)}">${esc(r.created_at)}</a></td><td>${esc(name[r.model_id])}</td>
       <td>${esc(b ? b.title : r.benchmark_key)}</td><td class="mono">${esc(r.agent)}</td>
-      <td>${runBadge(r)}</td><td>${ofTasks(r)}</td><td class="mono">${pct(r.score)}</td></tr>`;
+      <td>${runBadge(r)}</td><td>${ofTasks(r)}</td><td class="mono">${scoreText(r)}</td></tr>`;
   }
   if (!runs.length) html += `<tr><td colspan="7" class="muted">No runs yet.</td></tr>`;
   view.innerHTML = html + "</tbody></table></div>";
@@ -268,11 +276,12 @@ async function showRun(runId) {
   if (d.benchmark.note) html += `<div class="note">${esc(d.benchmark.note)}</div>`;
   if (r.partial) html += `<div class="note">Test run: ${r.n_tasks} of the benchmark's ${r.n_benchmark_tasks} tasks. Its score covers only these tasks and is not an index result.</div>`;
   html += `<div class="kpis">
-    <div class="kpi"><b>${pct(r.score)}</b><span>${r.partial ? `score of these ${r.n_tasks} tasks (test)` : `score (all ${r.n_tasks} tasks)`}</span></div>
+    <div class="kpi${r.outcome === "failed" ? " bad" : ""}"><b>${scoreText(r)}</b><span>${r.outcome === "failed" ? "every task ended in an error" : r.partial ? `score of these ${r.n_tasks} tasks (test)` : `score (all ${r.n_tasks} tasks)`}</span></div>
     <div class="kpi"><b>${r.n_finished}/${r.n_tasks}</b><span>finished</span></div>
     <div class="kpi"><b>${c.n_running ?? "–"}</b><span>running now</span></div>
     <div class="kpi"><b>${(c.n_queued ?? 0) + (c.n_paused ?? 0)}</b><span>waiting</span></div>
-    <div class="kpi"><b>${r.n_errors}</b><span>errors</span></div></div>`;
+    <div class="kpi${r.n_errors ? " bad" : ""}"><b>${r.n_errors}</b><span>errors</span></div></div>`;
+  if (r.outcome === "failed") html += `<div class="note err">Every finished task ended in an error, so the score is no result. Usually the setup is the cause, not the model: open a task below for its exception, fix the cause, then Retry errors.</div>`;
   html += `<div class="panel row" style="justify-content:space-between">
     <div class="conc"><label for="conc" style="display:inline">Tasks at once</label>
       <input id="conc" type="range" min="1" max="64" value="${d.concurrency ?? 1}" ${active && d.concurrency ? "" : "disabled"}>
@@ -311,7 +320,7 @@ async function showRun(runId) {
   html += `<h2>Tasks</h2><div class="panel"><table><thead><tr><th>Task</th><th>State</th><th>Phase</th><th>Reward</th><th>Error</th><th>Attempts</th></tr></thead><tbody>`;
   for (const t of d.tasks) {
     const cls = t.reward === null ? "" : t.reward >= 1 ? "reward1" : t.reward <= 0 ? "reward0" : "";
-    html += `<tr><td class="mono">${esc(t.task)}</td><td><span class="state ${esc(t.state)}">${esc(t.state)}</span></td>
+    html += `<tr><td class="mono">${esc(t.task)}</td><td>${taskBadge(t)}</td>
       <td class="mono">${esc(t.phase ?? "")}</td><td class="mono ${cls}">${t.reward === null ? "–" : t.reward.toFixed(3)}</td>
       <td class="mono">${esc(t.error_type ?? "")}</td><td>${t.attempts}</td></tr>`;
   }
