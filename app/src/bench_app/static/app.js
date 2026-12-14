@@ -203,6 +203,8 @@ function showThroughput() {
   const el = (id) => document.getElementById(id);
   const PREFILL_COLOR = "#f5b74e";  // as prefill in the agents' timeline
   const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
+  // the figures: groups of three set apart by a small margin (in a monospace font any space character is a full digit wide)
+  const groups = (n) => Math.round(n).toLocaleString("en-US").split(",").map((g, i) => i ? `<i>${g}</i>` : g).join("");
   let prefill = [], chartLayout = null;
   let history = [], raf = null, timeline = [], tlLayout = null, calls = [];
   // Per request: decode speed bands (tok/s) and TTFT bands (s); sources in the note under the charts
@@ -478,9 +480,9 @@ function showThroughput() {
       dials["tp-pf"].target = m.prefill_tok_s || 0;  // the last 10 s
       if (m.prefill_history) prefill = m.prefill_history;
       if (!raf) raf = requestAnimationFrame(ease);
-      el("tp-10s").textContent = fmt(m.tok_s_10s);
-      el("tp-peak").textContent = fmt(m.peak_tok_s);
-      el("tp-min").textContent = fmt(m.tokens_last_min);
+      el("tp-10s").innerHTML = groups(m.tok_s_10s);
+      el("tp-peak").innerHTML = groups(m.peak_tok_s);
+      el("tp-min").innerHTML = groups(m.tokens_last_min);
       el("tp-flight").textContent = m.in_flight;
       el("tp-phases").textContent = `calls in flight: ${m.waiting} waiting, ${m.thinking} thinking, ${m.writing} writing`;
       if (m.history || m.second !== undefined) { draw(); runs(m.runs); }
