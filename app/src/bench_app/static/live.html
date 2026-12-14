@@ -111,6 +111,7 @@ function layout() {
     if (!width) return; // hidden: fits on the next layout
     const size = fontFor(width);
     if (t.term.options.fontSize !== size) t.term.options.fontSize = size;
+    t.card.querySelector(".model").style.fontSize = `${size}px`;  // the model text in the terminal's size
     try { t.fit.fit(); } catch (e) { /* not rendered yet */ }
   }));
 }
