@@ -159,15 +159,14 @@ async function startIndexRun(modelId, name) {
 function showThroughput() {
   setNav("throughput");
   view.innerHTML = `<h1>Throughput</h1>
+    <div class="tp-stage"><canvas class="tp-chart" id="tp-chart"></canvas>
     <div class="tp-hero"><div><div class="tp-big idle" id="tp-now">0</div><div class="tp-unit">tokens / second now</div></div>
       <div class="tp-side">
         <div><b id="tp-10s">0</b><span>tok/s, last 10 s</span></div>
         <div><b id="tp-peak">0</b><span>peak second, 10 min</span></div>
         <div><b id="tp-min">0</b><span>tokens, last minute</span></div>
         <div><b id="tp-flight">0</b><span id="tp-phases">calls in flight</span></div>
-      </div></div>
-    <canvas class="tp-chart" id="tp-chart"></canvas>
-    <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
+      </div></div></div>
     <h2>Per request: what one user would feel <button class="info-btn" id="pr-info-btn" title="How to read this">ⓘ</button></h2>
     <dialog id="pr-info" class="info-dialog"><h3>Per request: what one user would feel</h3>
       <p>Each dot: one model call that ended (bigger: more tokens); speed from its first token to its end, white line:
@@ -197,6 +196,7 @@ function showThroughput() {
     <div class="tl-legend"><span><i style="background:#f5b74e"></i>prefill</span>
       <span><i style="background:#b38cff"></i>thinking</span><span><i style="background:#5aa9ff"></i>writing (answer, tool calls)</span>
       <span>brighter: more tokens in that second</span><span>blank: no model call (the agent runs commands or waits)</span></div>
+    <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
     <p class="muted" id="tp-state" style="font-size:12px"></p>`;
   const el = (id) => document.getElementById(id);
   const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
@@ -406,7 +406,7 @@ function showThroughput() {
     const g = c.getContext("2d");
     g.scale(dpr, dpr);
     const css = getComputedStyle(document.documentElement);
-    const n = 600, max = Math.max(10, ...history) * 1.15, pad = 28;
+    const n = 600, max = Math.max(10, ...history) * 1.9, pad = 28;  // headroom for the figures on top
     const x = (i) => pad + (i / (n - 1)) * (w - pad - 8), y = (v) => h - 18 - (v / max) * (h - 30);
     g.strokeStyle = css.getPropertyValue("--line"); g.fillStyle = css.getPropertyValue("--muted");
     g.font = "11px " + css.getPropertyValue("--mono"); g.lineWidth = 1;
