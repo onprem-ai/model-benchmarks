@@ -35,7 +35,8 @@ THROUGHPUT_WINDOW = 10.0   # seconds over which the run's output tokens per seco
 NOW_WINDOW = 3.0           # seconds behind "tokens per second now"
 BUCKET = 0.25              # seconds per meter bucket
 HISTORY_SEC = 600          # seconds the meter keeps
-TOKENS_PER_CHAR = 0.27     # first guess for a run, until its first finished calls give the real ratio
+TOKENS_PER_CHAR = 0.27
+PER_REQUEST_SEC = 60        # the per-request summary (what one user feels): calls that ended in the last minute     # first guess for a run, until its first finished calls give the real ratio
 
 
 class Meter:
@@ -168,6 +169,23 @@ class Timeline:
                 out.append({"run_id": key[0], "task": key[1], "phases": "".join(phases),
                             "tokens": tokens.get(key, [0] * seconds)})
         out.sort(key=lambda r: (r["run_id"], r["task"] or ""))
+        return out
+
+    def speeds(self, seconds: int, now: float | None = None) -> list[dict]:
+        """Calls that ended without an error in the last `seconds`, oldest first: what one user of the endpoint
+        would have felt (TTFT and decode speed from the first token to the end)."""
+        now = time.monotonic() if now is None else now
+        out = []
+        for calls in list(self.calls.values()):
+            for c in calls:
+                if c.ended is None or c.error or c.ended < now - seconds:
+                    continue
+                tok_s = c.tok_s()
+                if tok_s is None:
+                    continue
+                out.append({"run_id": c.run_id, "ago_sec": round(now - c.ended, 1), "tok_s": tok_s,
+                            "ttft_sec": round(c.ttft(), 2), "tokens": c.completion_tokens()})
+        out.sort(key=lambda r: -r["ago_sec"])
         return out
 
 
@@ -509,7 +527,7 @@ class Relay:
     def throughput(self, run_id: str) -> float:
         return self.meter.rate(THROUGHPUT_WINDOW, run_id)
 
-    def overall(self, history_seconds: int = 0, timeline_seconds: int = 0) -> dict:
+    def overall(self, history_seconds: int = 0, timeline_seconds: int = 0, calls_seconds: int = 0) -> dict:
         """All runs: tokens per second now (3 s) and smoothed (10 s), calls in flight, per run, and a history."""
         now = time.monotonic()
         inflight = list(self.inflight.values())
@@ -526,7 +544,9 @@ class Relay:
                 "runs": {r: {"tok_s": v, "in_flight": sum(c.run_id == r for c in inflight)}
                          for r, v in per_run.items()},
                 "history": hist[-history_seconds:] if history_seconds else [],
-                "timeline": self.timeline.rows(timeline_seconds, now) if timeline_seconds else []}
+                "timeline": self.timeline.rows(timeline_seconds, now) if timeline_seconds else [],
+                "per_request": self.timeline.speeds(PER_REQUEST_SEC, now),
+                "calls": self.timeline.speeds(calls_seconds, now) if calls_seconds else []}
 
     def live(self, run_id: str) -> dict:
         """Calls in flight, output tokens per second over the last seconds, and the latest call per task."""

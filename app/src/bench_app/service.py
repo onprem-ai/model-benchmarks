@@ -179,6 +179,34 @@ class TimelineRow(BaseModel):
     tokens: list[int] = Field(description="output tokens per second (estimated while streaming)")
 
 
+class CallSpeed(BaseModel):
+    run_id: str
+    ago_sec: float = Field(description="seconds since the call ended")
+    tok_s: float = Field(description="output tokens per second from its first token to its end (decode speed)")
+    ttft_sec: float = Field(description="time to first token: queueing and prefill")
+    tokens: int = Field(description="output tokens of the call")
+
+
+class PerRequest(BaseModel):
+    """What one user of the endpoint would feel, from the calls that ended in the last minute. Guide: about 5
+    tok/s is average reading speed (238 words a minute, Brysbaert 2019), 10 a comfortable reading floor, above
+    20 extra speed only shortens the wait for the whole answer, 40 (25 ms a token) a strict interactive target;
+    TTFT under 1 s keeps the flow of thought, over 10 s loses attention (Nielsen)."""
+    calls: int = Field(description="calls that ended in the last 60 s")
+    tok_s_p10: float | None = Field(description="decode speed per call: the slowest tenth is below this")
+    tok_s_p50: float | None = Field(description="decode speed per call: median")
+    tok_s_p90: float | None = Field(description="decode speed per call: the fastest tenth is above this")
+    ttft_p50: float | None = Field(description="time to first token, seconds: median")
+    ttft_p90: float | None = Field(description="time to first token, seconds: 90th percentile")
+
+
+def _pct(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    v = sorted(values)
+    return round(v[min(len(v) - 1, int(q * len(v)))], 2)
+
+
 class Throughput(BaseModel):
     tok_s: float = Field(description="output tokens per second of all runs together, over the last 3 s")
     tok_s_10s: float = Field(description="the same over the last 10 s (steadier)")
@@ -191,6 +219,8 @@ class Throughput(BaseModel):
     runs: list[RunThroughput] = Field(description="runs with tokens in the last 10 s or calls in flight, busiest first")
     history: list[float] = Field(description="tokens per second, one value per second, oldest first (history_seconds)")
     timeline: list[TimelineRow] = Field(default_factory=list, description="per agent and second (timeline_seconds)")
+    per_request: PerRequest = Field(description="what one user would feel: speed and TTFT per call, last 60 s")
+    calls: list[CallSpeed] = Field(default_factory=list, description="each finished call (calls_seconds), oldest first")
     changed: bool | None = Field(default=None, description="with wait_seconds: whether tokens started or stopped flowing")
 
 
@@ -839,12 +869,14 @@ class Bench:
                     length_stops=sum(1 for r in rows if r["finish_reason"] == "length"))
 
     async def throughput(self, history_seconds: int = 0, wait_seconds: float = 0,
-                         timeline_seconds: int = 0) -> Throughput:
+                         timeline_seconds: int = 0, calls_seconds: int = 0) -> Throughput:
         """Output tokens per second of all runs now, from the relay. wait_seconds: return as soon as tokens start
         or stop flowing (or the wait ends)."""
         empty = {"tok_s": 0.0, "tok_s_10s": 0.0, "peak_tok_s": 0, "tokens_last_min": 0, "in_flight": 0,
-                 "thinking": 0, "writing": 0, "waiting": 0, "runs": {}, "history": [], "timeline": []}
-        get = (lambda: self.relay.overall(history_seconds, timeline_seconds)) if self.relay else (lambda: empty)
+                 "thinking": 0, "writing": 0, "waiting": 0, "runs": {}, "history": [], "timeline": [],
+                 "per_request": [], "calls": []}
+        get = ((lambda: self.relay.overall(history_seconds, timeline_seconds, calls_seconds)) if self.relay
+               else (lambda: empty))
         now = get()
         changed = None
         if wait_seconds > 0:
@@ -872,7 +904,11 @@ class Bench:
                 model = await self.store.model(run.model_id) if run else None
                 labels[row["run_id"]] = (model.name if model else None, run.benchmark_key if run else None)
             timeline.append(TimelineRow(**row, model=labels[row["run_id"]][0], benchmark=labels[row["run_id"]][1]))
-        return Throughput(**{**now, "runs": runs, "timeline": timeline}, changed=changed)
+        last = now["per_request"]
+        speeds, ttfts = [c["tok_s"] for c in last], [c["ttft_sec"] for c in last]
+        per_request = PerRequest(calls=len(last), tok_s_p10=_pct(speeds, 0.1), tok_s_p50=_pct(speeds, 0.5),
+                                 tok_s_p90=_pct(speeds, 0.9), ttft_p50=_pct(ttfts, 0.5), ttft_p90=_pct(ttfts, 0.9))
+        return Throughput(**{**now, "runs": runs, "timeline": timeline, "per_request": per_request}, changed=changed)
 
     async def llm_stats(self, ref: str, by_task: bool = False, task: str | None = None) -> LlmStats:
         run = await self.run_ref(ref)

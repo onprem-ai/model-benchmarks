@@ -19,6 +19,19 @@ def test_timeline_shows_per_second_what_an_agents_calls_do():
     assert row["phases"] == "....pptttwww..."  # prefill 990-991, thinking 992-994, writing 995-997
     assert row["tokens"][993 - 986] == 3 and row["tokens"][996 - 986] == 5 and sum(row["tokens"]) == 8
     assert tl.rows(15, now=2000.0) == []  # long gone
+
+
+def test_speeds_give_each_finished_calls_decode_speed_and_ttft():
+    tl = Timeline()
+    ok = Call(call_id="a", run_id="r", task="t", started=100.0, started_at="", first_token=102.0, ended=106.0,
+              usage={"completion_tokens": 200})
+    failed = Call(call_id="b", run_id="r", task="t", started=100.0, started_at="", first_token=101.0, ended=103.0,
+                  error="cut")
+    going = Call(call_id="c", run_id="r", task="u", started=104.0, started_at="", first_token=105.0)
+    for c in (ok, failed, going):
+        tl.add_call(c)
+    assert tl.speeds(60, now=110.0) == [{"run_id": "r", "ago_sec": 4.0, "tok_s": 50.0, "ttft_sec": 2.0, "tokens": 200}]
+    assert tl.speeds(3, now=110.0) == []  # ended before the window
 from bench_app.service import TaskRow
 from bench_app.store import run_outcome
 from test_api import HARBOR, JOB, call, client, job, mock_harbor, setup_model, work  # noqa: F401 (fixtures)

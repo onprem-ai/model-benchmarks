@@ -202,12 +202,14 @@ def build_tools(bench: "callable") -> FastMCP:
         history_seconds: Annotated[int, Field(ge=0, le=600, description="also tokens per second for each of the last N seconds; 0: none")] = 0,
         wait_seconds: Annotated[float, Field(ge=0, le=300, description="wait up to this long until tokens start or stop flowing; 0: answer at once")] = 0,
         timeline_seconds: Annotated[int, Field(ge=0, le=600, description="also per agent (run and task) and second what its model calls do: prefill, thinking, writing, with tokens; 0: none")] = 0,
+        calls_seconds: Annotated[int, Field(ge=0, le=600, description="also each call that ended in the last N seconds: decode tok/s, TTFT, tokens; 0: none")] = 0,
     ) -> Throughput:
         """Output tokens per second of all runs together, now (3 s) and steadier (10 s), the peak of the last 10
         minutes, calls in flight (waiting, thinking, writing) and the busiest runs. Measured by the relay as the
-        tokens stream; a finished call's own token count settles the estimate. One run's figures: llm_stats."""
+        tokens stream; a finished call's own token count settles the estimate. per_request: what one user would
+        feel (decode speed and TTFT per call, last minute, with reference ranges). One run's figures: llm_stats."""
         return await bench().throughput(history_seconds=history_seconds, wait_seconds=wait_seconds,
-                                        timeline_seconds=timeline_seconds)
+                                        timeline_seconds=timeline_seconds, calls_seconds=calls_seconds)
 
     @mcp.tool()
     async def llm_stats(

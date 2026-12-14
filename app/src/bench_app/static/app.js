@@ -168,6 +168,21 @@ function showThroughput() {
       </div></div>
     <canvas class="tp-chart" id="tp-chart"></canvas>
     <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
+    <h2>Per request: what one user would feel</h2>
+    <div class="pr-wrap">
+      <div class="panel pr-gauge"><canvas id="pr-gauge" height="170"></canvas>
+        <div class="pr-big" id="pr-big">–</div><div class="muted" style="font-size:12px">tok/s per request (median, last minute)</div>
+        <div class="pr-band" id="pr-band"></div><div class="pr-figs" id="pr-figs"></div></div>
+      <div class="panel pr-charts"><canvas id="pr-speed" height="200"></canvas><canvas id="pr-ttft" height="110" style="margin-top:8px"></canvas></div>
+    </div>
+    <p class="pr-src">Each dot: one model call that ended (bigger: more tokens); speed from its first token to its end, white line:
+      running median. Ranges: average adult reading is 238 words a minute, about 5 tok/s
+      (<a href="https://doi.org/10.1016/j.jml.2019.104047" target="_blank">Brysbaert 2019</a>); about 10 tok/s is a comfortable floor
+      (twice reading speed), above about 20 more speed only shortens the wait for the whole answer
+      (<a href="https://arxiv.org/abs/2404.16283" target="_blank">Andes</a>); 40 tok/s (25 ms a token) is a strict interactive target
+      (<a href="https://arxiv.org/abs/2407.07000" target="_blank">Etalon</a>). An agent does not read: for it, faster is always better.
+      TTFT: under 1 s the flow of thought holds, over 10 s attention is lost
+      (<a href="https://www.nngroup.com/articles/response-times-3-important-limits/" target="_blank">Nielsen</a>); agents send long contexts, so prefill takes longer.</p>
     <h2>Agents: where the tokens go</h2>
     <div class="panel tl-wrap"><canvas id="tp-tl" height="60"></canvas><div class="tl-tip" id="tp-tl-tip"></div></div>
     <div class="tl-legend"><span><i style="background:#f5b74e"></i>prefill</span>
@@ -176,7 +191,95 @@ function showThroughput() {
     <p class="muted" id="tp-state" style="font-size:12px"></p>`;
   const el = (id) => document.getElementById(id);
   const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
-  let history = [], shown = 0, target = 0, raf = null, timeline = [], tlLayout = null;
+  let history = [], shown = 0, target = 0, raf = null, timeline = [], tlLayout = null, calls = [], perReq = null;
+  // Per request: decode speed bands (tok/s) and TTFT bands (s); sources in the note under the charts
+  const SPEED_BANDS = [[0, 5, "#ff6b6b", "slower than reading"], [5, 10, "#ff9f43", "reading pace"],
+    [10, 20, "#f5d04e", "comfortable to read"], [20, 40, "#9be37a", "faster than reading"], [40, Infinity, "#3ecf8e", "interactive target met"]];
+  const TTFT_BANDS = [[0, 1, "#3ecf8e", "flow holds"], [1, 10, "#f5b74e", "noticeable wait"], [10, Infinity, "#ff6b6b", "attention lost"]];
+  const bandOf = (bands, v) => bands.find(([a, b]) => v >= a && v < b) || bands[bands.length - 1];
+  const SP_LO = 1, TT_LO = 0.1;
+  const logPos = (v, lo, hi) => Math.max(0, Math.min(1, Math.log(Math.max(v, lo) / lo) / Math.log(hi / lo)));
+  const canvas2d = (id) => {
+    const c = el(id);
+    if (!c) return null;
+    const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = Number(c.getAttribute("height"));
+    c.style.height = `${h}px`; c.width = w * dpr; c.height = h * dpr;
+    const g = c.getContext("2d");
+    g.scale(dpr, dpr);
+    g.font = "11px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+    return { g, w, h };
+  };
+  const drawGauge = () => {
+    const cv = canvas2d("pr-gauge");
+    if (!cv) return;
+    const { g, w, h } = cv, cx = w / 2, cy = h - 16, r = Math.min(w / 2 - 24, h - 30), hi = 200;
+    const ang = (v) => Math.PI + Math.PI * logPos(v, SP_LO, hi);
+    for (const [a, b, col] of SPEED_BANDS) {
+      g.beginPath(); g.arc(cx, cy, r, ang(Math.max(a, SP_LO)), ang(Math.min(b, hi)));
+      g.strokeStyle = col; g.globalAlpha = 0.35; g.lineWidth = 16; g.stroke();
+    }
+    g.globalAlpha = 1;
+    g.fillStyle = "#8b95a1";
+    for (const v of [1, 5, 10, 20, 40, 100, 200]) {
+      const a = ang(v);
+      g.fillText(String(v), cx + Math.cos(a) * (r + 14) - 8, cy + Math.sin(a) * (r + 14) + 4);
+    }
+    const p = perReq;
+    if (p && p.tok_s_p10 != null) {  // the spread of the last minute, then the median as the needle
+      g.beginPath(); g.arc(cx, cy, r, ang(p.tok_s_p10), Math.max(ang(p.tok_s_p90), ang(p.tok_s_p10) + 0.02));
+      g.strokeStyle = bandOf(SPEED_BANDS, p.tok_s_p50)[2]; g.lineWidth = 16; g.stroke();
+      const a = ang(p.tok_s_p50);
+      g.beginPath(); g.moveTo(cx, cy); g.lineTo(cx + Math.cos(a) * (r + 6), cy + Math.sin(a) * (r + 6));
+      g.strokeStyle = "#e6e6e6"; g.lineWidth = 3; g.lineCap = "round"; g.stroke();
+      g.beginPath(); g.arc(cx, cy, 5, 0, 2 * Math.PI); g.fillStyle = "#e6e6e6"; g.fill();
+    }
+    const band = p && p.tok_s_p50 != null ? bandOf(SPEED_BANDS, p.tok_s_p50) : null;
+    el("pr-big").textContent = p && p.tok_s_p50 != null ? Math.round(p.tok_s_p50) : "–";
+    el("pr-big").style.color = band ? band[2] : "";
+    el("pr-band").textContent = band ? band[3] : "no finished calls in the last minute";
+    el("pr-band").style.color = band ? band[2] : "";
+    el("pr-figs").innerHTML = p && p.calls ? `slowest tenth below ${Math.round(p.tok_s_p10)} · fastest above ${Math.round(p.tok_s_p90)} tok/s<br>` +
+      `TTFT median ${p.ttft_p50.toFixed(1)} s · p90 ${p.ttft_p90.toFixed(1)} s · ${p.calls} calls` : "";
+  };
+  const scatter = (id, bands, lo, hiMin, value, unit, ticks) => {  // calls over the last 5 minutes on a log scale
+    const cv = canvas2d(id);
+    if (!cv) return;
+    const { g, w, h } = cv, L = 40, R = 150, T = 4, B = 16, n = 300;
+    const hi = Math.max(hiMin, ...calls.map(value)) * 1.1;
+    const y = (v) => T + (h - T - B) * (1 - logPos(v, lo, hi));
+    const x = (ago) => L + (w - L - R) * (1 - ago / n);
+    for (const [a, b, col, label] of bands) {  // the ranges behind the dots
+      const top = y(Math.min(b, hi)), bot = y(Math.max(a, lo));
+      if (bot <= top) continue;
+      g.globalAlpha = 0.09; g.fillStyle = col; g.fillRect(L, top, w - L - R, bot - top);
+      g.globalAlpha = 0.9; g.fillRect(w - R + 6, top + 1, 3, bot - top - 2);
+      g.fillStyle = col; if (bot - top > 11) g.fillText(label, w - R + 14, (top + bot) / 2 + 4);
+    }
+    g.globalAlpha = 1; g.fillStyle = "#8b95a1";
+    for (const v of ticks) if (v >= lo && v <= hi) g.fillText(`${v}${unit}`, 0, y(v) + 4);
+    for (let m = 5; m >= 0; m--) g.fillText(m ? `-${m} min` : "now", Math.max(L, x(m * 60) - (m ? 18 : 24)), h - 3);
+    for (const c of calls) {
+      const v = value(c);
+      g.beginPath(); g.arc(x(c[0]), y(v), Math.min(7, 1.5 + Math.sqrt(c[3]) / 6), 0, 2 * Math.PI);
+      g.fillStyle = bandOf(bands, v)[2]; g.globalAlpha = 0.7; g.fill();
+    }
+    g.globalAlpha = 1;
+    const pts = [];  // running median: the calls of the 30 s before each 5 s step
+    for (let ago = n; ago >= 0; ago -= 5) {
+      const vs = calls.filter((c) => c[0] >= ago && c[0] < ago + 30).map(value).sort((a, b) => a - b);
+      if (vs.length >= 3) pts.push([x(ago), y(vs[Math.floor(vs.length / 2)])]);
+    }
+    if (pts.length > 1) {
+      g.beginPath(); pts.forEach(([px, py], i) => (i ? g.lineTo(px, py) : g.moveTo(px, py)));
+      g.strokeStyle = "rgba(230,230,230,.85)"; g.lineWidth = 2; g.stroke();
+    }
+    if (!calls.length) { g.fillStyle = "#8b95a1"; g.fillText("No finished model calls in the last 5 minutes.", L + 8, T + 16); }
+  };
+  const drawPerRequest = () => {
+    drawGauge();
+    scatter("pr-speed", SPEED_BANDS, SP_LO, 100, (c) => c[1], " t/s", [1, 5, 10, 20, 40, 100, 200, 500]);
+    scatter("pr-ttft", TTFT_BANDS, TT_LO, 30, (c) => c[2], " s", [0.1, 1, 10, 60]);
+  };
   const TL = { p: [245, 183, 78], t: [179, 140, 255], w: [90, 169, 255] }, ROW = 13, HEAD = 18, LEFT = 28, AXIS = 18;
   // Slots, not names: an agent keeps its slot; a slot whose agent made no model call for FREE_AFTER seconds takes
   // the next new agent (to the right of the old one's last call). The chart cannot know that a task ended.
@@ -334,6 +437,7 @@ function showThroughput() {
       el("tp-phases").textContent = `calls in flight: ${m.waiting} waiting, ${m.thinking} thinking, ${m.writing} writing`;
       if (m.history || m.second !== undefined) { draw(); runs(m.runs); }
       if (m.timeline) { timeline = m.timeline; drawTimeline(); }
+      if (m.calls) { calls = m.calls; perReq = m.per_request; drawPerRequest(); }
     };
     ws.onclose = () => {  // the app restarted or the network dropped: try again
       if (throughputSocket !== ws) return;
@@ -342,7 +446,7 @@ function showThroughput() {
     };
   };
   connect();
-  window.addEventListener("resize", () => { draw(); drawTimeline(); });
+  window.addEventListener("resize", () => { draw(); drawTimeline(); drawPerRequest(); });
 }
 
 // ------------------------------------------------------------------ runs

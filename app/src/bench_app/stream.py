@@ -194,7 +194,8 @@ TIMELINE_SEC = 300          # the throughput page's per-agent timeline: the last
 async def throughput_live(ws: WebSocket):
     """All runs' output tokens per second, four times a second. The first message carries ten minutes of history
     (one value per second); later ones carry `second`, the value of the second that has just closed. Once a second
-    a message also carries `timeline`: per agent the last five minutes (see relay.Timeline)."""
+    a message also carries `timeline`: per agent the last five minutes (see relay.Timeline), and `calls`: the calls
+    that ended in that time as [seconds ago, decode tok/s, TTFT, tokens]."""
     bench = ws.app.state.bench
     await ws.accept()
     last_second, failing = None, False
@@ -205,7 +206,8 @@ async def throughput_live(ws: WebSocket):
             new_second = first or second != last_second  # the timeline and the history point: once a second
             try:
                 t = await bench.throughput(history_seconds=600 if first else 1,
-                                           timeline_seconds=TIMELINE_SEC if new_second else 0)
+                                           timeline_seconds=TIMELINE_SEC if new_second else 0,
+                                           calls_seconds=TIMELINE_SEC if new_second else 0)
             except Exception:  # one bad tick must not close the page's stream: log it once, try again
                 if not failing:
                     log.exception("throughput stream: a tick failed")
@@ -213,9 +215,10 @@ async def throughput_live(ws: WebSocket):
                 await asyncio.sleep(1)
                 continue
             failing = False
-            message = {"type": "throughput", **t.model_dump(exclude={"history", "changed", "timeline"})}
+            message = {"type": "throughput", **t.model_dump(exclude={"history", "changed", "timeline", "calls"})}
             if new_second:
                 message["timeline"] = [r.model_dump() for r in t.timeline]
+                message["calls"] = [[c.ago_sec, c.tok_s, c.ttft_sec, c.tokens] for c in t.calls]  # compact
                 if first:
                     message["history"] = t.history
                 else:
