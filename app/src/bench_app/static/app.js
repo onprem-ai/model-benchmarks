@@ -159,8 +159,6 @@ async function startIndexRun(modelId, name) {
 function showThroughput() {
   setNav("throughput");
   view.innerHTML = `<h1>Throughput</h1>
-    <p class="sub">Output tokens per second of all runs together, measured by the relay as the tokens stream.
-      The large number: the last 3 seconds; the chart: one point per second, the last 10 minutes.</p>
     <div class="tp-hero"><div><div class="tp-big idle" id="tp-now">0</div><div class="tp-unit">tokens / second now</div></div>
       <div class="tp-side">
         <div><b id="tp-10s">0</b><span>tok/s, last 10 s</span></div>
@@ -172,15 +170,41 @@ function showThroughput() {
     <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
     <h2>Agents: where the tokens go</h2>
     <div class="panel tl-wrap"><canvas id="tp-tl" height="60"></canvas><div class="tl-tip" id="tp-tl-tip"></div></div>
-    <div class="tl-legend"><span><i style="background:#f5b74e"></i>prefill (sent, no token yet: TTFT)</span>
+    <div class="tl-legend"><span><i style="background:#f5b74e"></i>prefill</span>
       <span><i style="background:#b38cff"></i>thinking</span><span><i style="background:#5aa9ff"></i>writing (answer, tool calls)</span>
       <span>brighter: more tokens in that second</span><span>blank: no model call (the agent runs commands or waits)</span></div>
     <p class="muted" id="tp-state" style="font-size:12px"></p>`;
   const el = (id) => document.getElementById(id);
   const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
   let history = [], shown = 0, target = 0, raf = null, timeline = [], tlLayout = null;
-  const TL = { p: [245, 183, 78], t: [179, 140, 255], w: [90, 169, 255] }, ROW = 13, HEAD = 18, LABEL = 190, AXIS = 18;
-  const drawTimeline = () => {  // one row per agent, one column per second; groups per run
+  const TL = { p: [245, 183, 78], t: [179, 140, 255], w: [90, 169, 255] }, ROW = 13, HEAD = 18, LEFT = 28, AXIS = 18;
+  // Slots, not names: an agent keeps its slot; a slot whose agent made no model call for FREE_AFTER seconds takes
+  // the next new agent (to the right of the old one's last call). The chart cannot know that a task ended.
+  const FREE_AFTER = 60;
+  const slotsByRun = new Map();  // run_id -> [[task, ...], ...]
+  const span = (r) => {
+    let a = -1, b = -1;
+    for (let i = 0; i < r.phases.length; i++) if (r.phases[i] !== ".") { if (a < 0) a = i; b = i; }
+    return [a, b];
+  };
+  const assignSlots = (runId, rows) => {
+    const n = rows[0].phases.length, byTask = new Map(rows.map((r) => [r.task ?? "", r]));
+    const slots = (slotsByRun.get(runId) || []).map((keys) => keys.filter((k) => byTask.has(k)));
+    const placed = new Set(slots.flat());
+    const fresh = rows.filter((r) => !placed.has(r.task ?? "")).sort((x, y) => span(x)[0] - span(y)[0]);
+    for (const r of fresh) {
+      const [first] = span(r);
+      const free = slots.findIndex((keys) => keys.every((k) => {
+        const last = span(byTask.get(k))[1];
+        return last <= n - 1 - FREE_AFTER && last < first;
+      }));
+      if (free >= 0) slots[free].push(r.task ?? ""); else slots.push([r.task ?? ""]);
+    }
+    while (slots.length && !slots[slots.length - 1].length) slots.pop();
+    slotsByRun.set(runId, slots);
+    return slots.map((keys) => keys.map((k) => byTask.get(k)));
+  };
+  const drawTimeline = () => {  // one slot per agent at a time, one column per second; groups per run
     const c = el("tp-tl");
     if (!c) return;
     const groups = [];
@@ -188,8 +212,10 @@ function showThroughput() {
       const g = groups[groups.length - 1];
       if (g && g.run_id === r.run_id) g.rows.push(r); else groups.push({ run_id: r.run_id, label: `${r.model ?? ""} · ${r.benchmark ?? ""}`, rows: [r] });
     }
+    for (const id of [...slotsByRun.keys()]) if (!groups.some((x) => x.run_id === id)) slotsByRun.delete(id);
+    for (const grp of groups) grp.slots = assignSlots(grp.run_id, grp.rows);
     const n = timeline.length ? timeline[0].phases.length : 300;
-    const h = Math.max(60, groups.length * HEAD + timeline.length * ROW + AXIS + 4);
+    const h = Math.max(60, groups.length * HEAD + groups.reduce((sum, x) => sum + x.slots.length, 0) * ROW + AXIS + 4);
     const dpr = window.devicePixelRatio || 1, w = c.clientWidth;
     c.style.height = `${h}px`; c.width = w * dpr; c.height = h * dpr;
     const g = c.getContext("2d");
@@ -200,48 +226,48 @@ function showThroughput() {
       g.fillStyle = css.getPropertyValue("--muted"); g.fillText("No model calls in the last 5 minutes.", 0, 24);
       tlLayout = null; return;
     }
-    const cw = (w - LABEL) / n;
+    const cw = (w - LEFT) / n;
     const nonzero = timeline.flatMap((r) => r.tokens.filter((v) => v > 0)).sort((a, b) => a - b);
     const cap = Math.max(10, nonzero.length ? nonzero[Math.floor(nonzero.length * 0.95)] : 10);
-    const rowsAt = [];
+    const slotsAt = [];
     let y = 0;
     for (const grp of groups) {
       g.fillStyle = css.getPropertyValue("--text"); g.fillText(grp.label, 0, y + 13);
       y += HEAD;
-      for (const r of grp.rows) {
-        g.fillStyle = css.getPropertyValue("--muted");
-        g.fillText((r.task ?? "(not attributed)").slice(0, 24), 8, y + ROW - 3);
-        g.fillStyle = css.getPropertyValue("--panel2"); g.fillRect(LABEL, y + 1, w - LABEL, ROW - 2);
-        for (let i = 0; i < n; i++) {
-          const ph = r.phases[i];
-          if (ph === ".") continue;
-          const [cr, cg, cb] = TL[ph];
-          const a = ph === "p" ? 0.85 : 0.22 + 0.78 * Math.min(1, r.tokens[i] / cap);
-          g.fillStyle = `rgba(${cr},${cg},${cb},${a})`;
-          g.fillRect(LABEL + i * cw, y + 1, Math.ceil(cw), ROW - 2);
+      for (const rows of grp.slots) {
+        g.fillStyle = css.getPropertyValue("--panel2"); g.fillRect(LEFT, y + 1, w - LEFT, ROW - 2);
+        for (const r of rows) {
+          for (let i = 0; i < n; i++) {
+            const ph = r.phases[i];
+            if (ph === ".") continue;
+            const [cr, cg, cb] = TL[ph];
+            const a = ph === "p" ? 0.85 : 0.22 + 0.78 * Math.min(1, r.tokens[i] / cap);
+            g.fillStyle = `rgba(${cr},${cg},${cb},${a})`;
+            g.fillRect(LEFT + i * cw, y + 1, Math.ceil(cw), ROW - 2);
+          }
         }
-        rowsAt.push({ y, r });
+        slotsAt.push({ y, rows });
         y += ROW;
       }
     }
     g.fillStyle = css.getPropertyValue("--muted");
     for (let m = 5; m >= 0; m--) {
-      const x = LABEL + (n - 1 - m * 60) * cw;
+      const x = LEFT + (n - 1 - m * 60) * cw;
       g.fillRect(x, y + 2, 1, 4);
-      g.fillText(m ? `-${m} min` : "now", Math.min(x - 12, w - 26), y + 16);
+      g.fillText(m ? `-${m} min` : "now", Math.max(0, Math.min(x - 12, w - 26)), y + 16);
     }
-    tlLayout = { rowsAt, cw, n, cap };
+    tlLayout = { slotsAt, cw, n, cap };
   };
   el("tp-tl").addEventListener("mousemove", (event) => {
     const tip = el("tp-tl-tip");
     if (!tlLayout) { tip.style.display = "none"; return; }
     const box = event.target.getBoundingClientRect(), x = event.clientX - box.left, y = event.clientY - box.top;
-    const row = tlLayout.rowsAt.find((o) => y >= o.y && y < o.y + ROW);
-    const i = Math.floor((x - LABEL) / tlLayout.cw);
-    if (!row || i < 0 || i >= tlLayout.n) { tip.style.display = "none"; return; }
-    const ph = { ".": "no model call", p: "prefill", t: "thinking", w: "writing" }[row.r.phases[i]];
-    tip.textContent = `${row.r.task ?? "(not attributed)"} · ${tlLayout.n - 1 - i} s ago · ${ph}` +
-      (row.r.tokens[i] ? ` · ${row.r.tokens[i]} tok` : "");
+    const slot = tlLayout.slotsAt.find((o) => y >= o.y && y < o.y + ROW);
+    const i = Math.floor((x - LEFT) / tlLayout.cw);
+    if (!slot || i < 0 || i >= tlLayout.n) { tip.style.display = "none"; return; }
+    const r = slot.rows.find((row) => row.phases[i] !== ".") || slot.rows[slot.rows.length - 1];
+    const ph = { ".": "no model call", p: "prefill", t: "thinking", w: "writing" }[r.phases[i]];
+    tip.textContent = `${r.task ?? "(not attributed)"} · ${tlLayout.n - 1 - i} s ago · ${ph}` + (r.tokens[i] ? ` · ${r.tokens[i]} tok` : "");
     tip.style.display = "block";
     tip.style.left = `${Math.min(x + 16, box.width - tip.offsetWidth)}px`; tip.style.top = `${y + 18}px`;
   });
