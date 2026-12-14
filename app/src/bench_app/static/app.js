@@ -158,7 +158,7 @@ async function startIndexRun(modelId, name) {
 // ------------------------------------------------------------------ throughput
 function showThroughput() {
   setNav("throughput");
-  view.innerHTML = `<h1>Throughput</h1>
+  view.innerHTML = `
     <div class="tp-stage"><canvas class="tp-chart" id="tp-chart"></canvas>
     <div class="tp-cross" id="tp-cross"></div><div class="tl-tip" id="tp-tip"></div>
     <div class="tp-hero"><div><div class="tp-big idle" id="tp-now">0</div><div class="tp-unit">generated tokens / second now</div></div>
