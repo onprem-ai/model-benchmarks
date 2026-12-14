@@ -425,21 +425,20 @@ function showThroughput() {
     }
     for (const [label, i] of [["-10 min", 0], ["-5 min", 300], ["now", n - 1]])
       g.fillText(label, Math.min(x(i), w - 30), h - 4);
-    const pf = prefill.slice(-n), poff = n - pf.length;
-    if (pf.some((v) => v > 0)) {
-      g.beginPath(); pf.forEach((v, i) => (i ? g.lineTo : g.moveTo).call(g, x(poff + i), py(v)));
-      g.strokeStyle = PREFILL_COLOR; g.globalAlpha = 0.85; g.lineWidth = 1.2; g.stroke(); g.globalAlpha = 1;
-    }
-    const pts = history.slice(-n), off = n - pts.length;
-    if (!pts.length) return;
-    const accent = css.getPropertyValue("--accent").trim();
-    const grad = g.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, accent + "66"); grad.addColorStop(1, accent + "05");
-    g.beginPath(); g.moveTo(x(off), y(0));
-    pts.forEach((v, i) => g.lineTo(x(off + i), y(v)));
-    g.lineTo(x(n - 1), y(0)); g.closePath(); g.fillStyle = grad; g.fill();
-    g.beginPath(); pts.forEach((v, i) => (i ? g.lineTo : g.moveTo).call(g, x(off + i), y(v)));
-    g.strokeStyle = accent; g.lineWidth = 1.5; g.stroke();
+    // one dot per second, and a 30 s moving average at half opacity, for each series
+    const avg = (vs) => vs.map((_, i) => { const w = vs.slice(Math.max(0, i - 29), i + 1); return w.reduce((t, v) => t + v, 0) / w.length; });
+    const series = (vs, yf, color) => {
+      const off = n - vs.length;
+      g.fillStyle = color; g.globalAlpha = 0.75;
+      vs.forEach((v, i) => { g.beginPath(); g.arc(x(off + i), yf(v), 1.6, 0, 2 * Math.PI); g.fill(); });
+      g.globalAlpha = 0.5; g.beginPath();
+      avg(vs).forEach((v, i) => (i ? g.lineTo : g.moveTo).call(g, x(off + i), yf(v)));
+      g.strokeStyle = color; g.lineWidth = 2.5; g.stroke(); g.globalAlpha = 1;
+    };
+    const pf = prefill.slice(-n);
+    if (pf.some((v) => v > 0)) series(pf, py, PREFILL_COLOR);
+    const pts = history.slice(-n);
+    if (pts.length) series(pts, y, css.getPropertyValue("--accent").trim());
   };
   const runs = (list) => {
     if (!list.length) { el("tp-runs").innerHTML = '<p class="muted" style="padding:12px">No model calls right now.</p>'; return; }
