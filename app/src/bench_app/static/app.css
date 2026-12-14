@@ -16,15 +16,16 @@ nav a.active, nav a:hover { color: var(--text); background: var(--panel2); text-
 .tp-stage { position: relative; margin: 8px 0 18px; }
 .tp-cross { position: absolute; top: 1px; bottom: 20px; width: 1px; background: rgba(230,230,230,.35); pointer-events: none; display: none; z-index: 3; }
 #tp-tip { z-index: 4; }
-.tp-hero { position: absolute; top: 18px; left: 64px; right: 24px; display: flex; align-items: flex-end; gap: 48px;
+.tp-hero { position: absolute; top: 18px; left: 64px; right: 24px; display: flex; align-items: flex-end; gap: 32px;
   flex-wrap: wrap; pointer-events: none; text-shadow: 0 0 12px var(--panel), 0 0 4px var(--panel); }
-.tp-big { font: 700 clamp(56px, 8.5vw, 140px)/0.9 var(--mono); letter-spacing: -0.04em; color: var(--text);
+.tp-big { font: 700 clamp(44px, 6.8vw, 120px)/0.9 var(--mono); letter-spacing: -0.04em; color: var(--text);
   font-variant-numeric: tabular-nums; transition: color 0.4s; }
-.tp-big { margin-bottom: -0.09em; }  /* the digits' own space below: the label sits as close as under the small figures */
+.tp-big { margin-bottom: -0.09em; width: calc(6 * (1ch - 0.04em)); white-space: nowrap; }  /* room for 6 digits: what is right of it stays put */
+/* the negative margin takes the digits' own space below: the label sits as close as under the small figures */
 .tp-big.pf { color: #f5b74e; }
 .tp-big.idle { color: var(--muted); }
 .tp-unit { font-size: 12px; color: var(--muted); margin-top: 6px; }  /* as .tp-side span */
-.tp-side { display: grid; grid-template-columns: repeat(2, minmax(150px, auto)); gap: 10px 28px; padding-bottom: 14px; }
+.tp-side { display: grid; grid-template-columns: repeat(2, minmax(150px, auto)); gap: 10px 28px; }  /* no padding below: its labels end on the line of the large numbers' labels */
 .tp-side b { display: block; font: 600 30px/1.1 var(--mono); font-variant-numeric: tabular-nums; }
 .tp-side span { color: var(--muted); font-size: 12px; }
 .tp-chart { width: 100%; height: 300px; display: block; background: var(--panel); border: 1px solid var(--line);
