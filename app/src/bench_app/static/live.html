@@ -34,13 +34,13 @@
   /* before the agent works (container starting, agent being set up): a film leader counting down, in a loop */
   .leader { position: absolute; inset: 0; z-index: 4; background: #0a0a0a; display: flex; flex-direction: column; align-items: center;
             justify-content: center; gap: 6%; container-type: size; pointer-events: none; }
-  .leader .disc { position: relative; height: 62cqh; max-height: 62cqw; aspect-ratio: 1; border-radius: 50%; border: 0.6cqh solid #9a9a9a; overflow: hidden; }
+  .leader .disc { position: relative; height: 62cqh; max-height: 62cqw; aspect-ratio: 1; border-radius: 50%; border: 0.6cqh solid #9a9a9a; overflow: hidden; opacity: 0.3; }
   .leader .disc::before { content: ""; position: absolute; inset: 9%; border-radius: 50%; border: 0.35cqh solid #6a6a6a; }
   .leader .sweep { position: absolute; inset: 0; border-radius: 50%; animation: leader-sweep 1s linear infinite;
                    background: conic-gradient(rgba(255,255,255,.16) 0turn, rgba(255,255,255,.16) var(--a, 0turn), transparent 0); }
   .leader .hand { position: absolute; left: 50%; top: 0; width: 0.35cqh; height: 50%; background: #bdbdbd; transform-origin: 50% 100%; animation: leader-hand 1s linear infinite; }
   .leader .cross { position: absolute; inset: 0; background: linear-gradient(#6a6a6a, #6a6a6a) 50% 0 / 0.3cqh 100% no-repeat, linear-gradient(#6a6a6a, #6a6a6a) 0 50% / 100% 0.3cqh no-repeat; }
-  .leader .num { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font: 700 36cqh/1 Georgia, "Times New Roman", serif; color: #e6e6e6;
+  .leader .num { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font: 700 36cqh/1 "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace; letter-spacing: -0.04em; color: #e6e6e6;
                  font-size: min(36cqh, 36cqw); text-shadow: 0 0 1cqh #0a0a0a; }
   .leader .what { color: #8f8f8f; font-size: max(10px, min(5cqh, 14px)); letter-spacing: .08em; text-transform: uppercase; }
   @property --a { syntax: "<angle>"; inherits: false; initial-value: 0turn; }
