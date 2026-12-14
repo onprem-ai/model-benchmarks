@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 from bench_app.benchmarks import AgentKind
 from bench_app.service import (Bench, BenchmarkInfo, EndpointAdded, IndexRow, Throughput, ModelCheck, OfferedModel, RunDetail,
-                               IndexRunStatus, LlmStats, RunStatus, TaskDetail, TaskSteps)
+                               IndexRunStatus, LlmStats, RunStatus, TaskDetail, TaskSteps, TaskSummary)
 from bench_app.store import Endpoint, Model, Run
 
 router = APIRouter(prefix="/api")
@@ -181,6 +181,11 @@ async def retry_errors(run_id: str, request: Request) -> RetryResult:
 @router.get("/runs/{run_id}/tasks/{task}", summary="One task: exception, verifier output, files")
 async def task_detail(run_id: str, task: str, request: Request) -> TaskDetail:
     return await bench(request).task_detail(run_id, task)
+
+
+@router.post("/runs/{run_id}/tasks/{task}/summary", summary="A summary of the agent's approach, by the run's model")
+async def summarize_task(run_id: str, task: str, request: Request) -> TaskSummary:
+    return await bench(request).summarize_task(run_id, task)
 
 
 @router.get("/runs/{run_id}/tasks/{task}/steps", summary="The agent's steps")

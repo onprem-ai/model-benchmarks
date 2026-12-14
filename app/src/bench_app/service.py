@@ -295,6 +295,10 @@ class TaskDetail(BaseModel):
     run_id: str
     task: str
     latest: TaskRow
+    benchmark: str | None = Field(default=None, description="the benchmark's title")
+    model: str | None = None
+    agent: str | None = None
+    instruction: str | None = Field(default=None, description="the task as the agent gets it (instruction.md, clipped)")
     earlier_attempts: list[TaskRow] = Field(default_factory=list)
     exception: str | None = Field(default=None, description="the end of exception.txt, if the attempt failed")
     reward_file: str | None = Field(default=None, description="verifier/reward.txt")
@@ -304,6 +308,67 @@ class TaskDetail(BaseModel):
     last_step: str | None = Field(default=None, description="the agent's last message (clipped)")
     files: list[FileInfo] = Field(default_factory=list, description="read any of them with read_task_file")
     task_dir: str | None = Field(default=None, description="the attempt's directory on the host")
+
+
+class TaskSummary(BaseModel):
+    run_id: str
+    task: str
+    summary: str = Field(description="what the agent did and where it stands, written by the model under test")
+    model: str
+    steps_total: int
+    steps_used: int = Field(description="steps the summary was written from (the first ones and the latest, if cut)")
+    latency_sec: float
+    usage: dict | None = None
+
+
+SUMMARY_PROMPT = """Below are a task and the steps an AI agent has taken on it so far (its notes, the commands \
+it sent, the ends of what came back). Write a short summary of the agent's approach for a person watching the run:
+
+- Goal: what the task asks, in one sentence.
+- Approach: the main steps in order, at most six bullets.
+- Problems: errors, dead ends or repeated attempts, if any.
+- State: where it stands now, or how it ended.
+
+Plain text with these four headings, no preamble, at most 200 words. Only what the steps show."""
+
+
+def approach_digest(instruction: str | None, steps: list[dict], budget: int = 40000) -> tuple[str, int]:
+    """The task and the agent's steps as text for the summary, within `budget` characters: every step shortened;
+    if they still do not fit, the first three and as many of the latest as fit. Returns the text and how many
+    steps it holds."""
+    def one(s: dict) -> str:
+        parts = [f"## Step {s.get('step_id')} ({s.get('source') or '?'})"]
+        if s.get("message"):
+            parts.append(_clip(str(s["message"]).strip(), 700))
+        calls = s.get("tool_calls") or []
+        for c in calls if isinstance(calls, list) else []:
+            args = c.get("arguments") or {}
+            command = args.get("keystrokes") if isinstance(args, dict) and "keystrokes" in args \
+                else f"{c.get('function_name')}({json.dumps(args)[:300]})"
+            parts.append("$ " + (_clip(str(command).strip(), 300) or ""))
+        obs = s.get("observation")
+        if isinstance(obs, dict):
+            obs = "\n".join(str(r.get("content", "")) for r in obs.get("results") or [])
+        if obs:
+            parts.append("-> " + (_clip(str(obs).rstrip(), 400, from_end=True) or ""))
+        return "\n".join(parts)
+
+    head = "# Task\n" + (_clip((instruction or "").strip(), 4000) or "(instruction not found)") + "\n\n# Steps\n"
+    steps = [s for s in steps if s.get("source") != "system"]
+    texts = [one(s) for s in steps]
+    room = budget - len(head)
+    if sum(len(t) + 2 for t in texts) <= room:
+        return head + "\n\n".join(texts), len(texts)
+    first = texts[:3]
+    room -= sum(len(t) + 2 for t in first) + 60
+    last: list[str] = []
+    for t in reversed(texts[3:]):
+        if len(t) + 2 > room:
+            break
+        last.insert(0, t)
+        room -= len(t) + 2
+    skipped = len(texts) - len(first) - len(last)
+    return head + "\n\n".join(first + [f"(... {skipped} steps left out ...)"] + last), len(first) + len(last)
 
 
 class Step(BaseModel):
@@ -1176,8 +1241,12 @@ class Bench:
         steps = (traj or {}).get("steps") or []
         files = sorted((FileInfo(path=str(p.relative_to(d)), bytes=p.stat().st_size)
                         for p in d.rglob("*") if p.is_file()), key=lambda f: f.path) if d else []
+        model = await self.store.model(run.model_id)
+        benchmark = BY_KEY.get(run.benchmark_key)
         return TaskDetail(
             run_id=run.run_id, task=task, latest=self._row(latest, len(attempts)),
+            benchmark=benchmark.title if benchmark else run.benchmark_key, model=model.name if model else None,
+            agent=benchmark.agent if benchmark else None, instruction=_clip(self._instruction(run, task), 20000),
             earlier_attempts=[self._row(a, len(attempts)) for a in attempts[1:]],
             exception=self._tail(d / "exception.txt", 3000) if d else None,
             reward_file=(self._tail(d / "verifier" / "reward.txt", 200) or "").strip() or None if d else None,
@@ -1185,6 +1254,49 @@ class Bench:
             agent_steps=len(steps) if traj else None, tokens=(traj or {}).get("final_metrics"),
             last_step=_clip(steps[-1].get("message"), 800) if steps else None,
             files=files, task_dir=str(d) if d else None)
+
+    def _instruction(self, run: Run, task: str) -> str | None:
+        benchmark = BY_KEY.get(run.benchmark_key)
+        if benchmark is None or "/" in task or task.startswith("."):
+            return None
+        f = Path(self.settings.work_dir) / benchmark.task_dir / task / "instruction.md"
+        return f.read_text(errors="replace") if f.is_file() else None
+
+    async def summarize_task(self, ref: str, task: str) -> TaskSummary:
+        """Asks the run's own model (directly, not through the relay: the call stays out of the run's figures)
+        for a summary of what the agent did on a task, from its trajectory."""
+        run, attempts = await self._attempts(ref, task)
+        traj = self._trajectory(self._task_dir(attempts[0]))
+        steps = (traj or {}).get("steps") or []
+        if not steps:
+            raise BenchError(404, f"{task}: no agent steps to summarize yet (no agent/trajectory.json: the agent "
+                                  "has not started, or it writes none, like Aider)")
+        digest, used = approach_digest(self._instruction(run, task), steps)
+        model = await self.store.model(run.model_id)
+        endpoint = await self.store.endpoint(model.endpoint_id)
+        body: dict = {"model": model.served_model_name, "max_tokens": 4096,
+                      "messages": [{"role": "user", "content": SUMMARY_PROMPT + "\n\n" + digest}]}
+        if model.reasoning_effort not in (None, ""):
+            body["reasoning_effort"] = model.reasoning_effort
+        started = time.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=300) as http:
+                response = await http.post(f"{endpoint.base_url}/chat/completions", json=body,
+                                           headers={"Authorization": f"Bearer {self.store.api_key(endpoint.endpoint_id)}"})
+        except httpx.HTTPError as exc:
+            raise BenchError(502, f"the model endpoint did not answer: {type(exc).__name__}: {exc}") from exc
+        if response.status_code >= 400:
+            raise BenchError(502, f"the model endpoint answered {response.status_code}: {response.text[:800]}")
+        try:
+            data = response.json()
+            text = (data["choices"][0].get("message") or {}).get("content")
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise BenchError(502, f"not a chat completion: {response.text[:500]}") from exc
+        if not text:
+            raise BenchError(502, "the model's answer has no content (all tokens went to reasoning?)")
+        return TaskSummary(run_id=run.run_id, task=task, summary=text.strip(), model=model.name,
+                           steps_total=len([s for s in steps if s.get("source") != "system"]), steps_used=used,
+                           latency_sec=round(time.monotonic() - started, 1), usage=data.get("usage"))
 
     async def task_steps(self, ref: str, task: str, last: int = 5, start: int | None = None) -> TaskSteps:
         run, attempts = await self._attempts(ref, task)

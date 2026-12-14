@@ -18,7 +18,8 @@ client of the same service.
 | `throughput` | output tokens per second of all runs together now, per run, a history per second, a timeline of the requests in lanes, speed and TTFT per call |
 | `run_status` | progress, score, errors by type, ETA, a hint; `wait_seconds` returns as soon as something changes |
 | `set_concurrency`, `pause_run`, `resume_run`, `cancel_run`, `retry_errors` | control a run while it goes |
-| `list_tasks`, `task_detail`, `task_steps`, `read_task_file`, `peek_task` | a task's exception, verifier output, agent steps, files and live terminal, without a shell |
+| `list_tasks`, `task_detail`, `task_steps`, `read_task_file`, `peek_task` | a task's instruction, exception, verifier output, agent steps, files and live terminal, without a shell |
+| `summarize_task` | the agent's approach on a task in a few lines, written by the run's own model from its steps |
 
 For a human:
 

@@ -28,7 +28,7 @@
   .card-head { display: flex; gap: 8px; align-items: center; padding: 2px 6px; background: #111; font-size: 11px; flex-shrink: 0; white-space: nowrap; overflow: hidden; }
   .card-head .task { color: #e6e6e6; overflow: hidden; text-overflow: ellipsis; }
   .card-head .phase { color: #b38cff; margin-left: auto; }
-  .card-body { flex: 1 1 auto; height: 0; min-height: 0; position: relative; }
+  .card-body { flex: 1 1 auto; height: 0; min-height: 0; position: relative; overflow: hidden; }
   .card-body .xterm { height: 100%; }
   .card-body .xterm-viewport { scrollbar-width: none; }
   .card .nopane { position: absolute; top: 0; left: 0; color: #666; font-size: 11px; padding: 8px; }
@@ -39,6 +39,15 @@
   .ph.done { color: #666; } .ph.error { color: #ff6b6b; }
   #llm { color: #8b95a1; } #llm b { color: #e6e6e6; font-weight: 500; font-variant-numeric: tabular-nums; }
   #llm .tps { display: inline-block; min-width: 5ch; text-align: right; }
+  #taskbtns { display: none; } .single #taskbtns { display: flex; }
+  #info { background: #0e0e0e; color: #d6d6d6; border: 1px solid #2b2b2b; padding: 0; width: min(900px, 92vw); max-height: 86vh; margin: auto; font-size: 13px; }
+  #info::backdrop { background: rgba(0,0,0,.6); }
+  #info header { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid #2b2b2b; }
+  #info header b { color: #e6e6e6; font-weight: 600; } #info header button { margin-left: auto; background: transparent; color: #aaa; border: 1px solid #333; padding: 1px 8px; font: inherit; cursor: pointer; }
+  #info .facts { display: flex; flex-wrap: wrap; gap: 4px 22px; padding: 8px 14px; border-bottom: 1px solid #2b2b2b; color: #8f8f8f; font-size: 12px; }
+  #info .facts b { color: #d6d6d6; font-weight: 500; }
+  #info pre { padding: 12px 14px; white-space: pre-wrap; word-break: break-word; font: inherit; line-height: 1.5; overflow: auto; max-height: calc(86vh - 110px); }
+  #info .bad { color: #ff8a8a; }
   #empty { margin: auto; color: #666; font-size: 13px; }
 </style>
 </head>
@@ -47,10 +56,12 @@
   <b id="title">live</b><span id="status">connecting</span>
   <span class="ctrl" id="layout"><button data-cols="0" class="active">auto</button><button data-cols="2">2</button><button data-cols="3">3</button><button data-cols="4">4</button><button data-cols="5">5</button><button data-cols="6">6</button></span>
   <span class="ctrl" id="scale" title="font size: every terminal shows 80 columns across its width, scaled by this"><button data-scale="0.6">60%</button><button data-scale="0.8">80%</button><button data-scale="1">100%</button><button data-scale="1.2">120%</button><button data-scale="1.4">140%</button></span>
+  <span class="ctrl" id="taskbtns"><button id="b-info" title="the task as the agent gets it, and where it stands">task info</button><button id="b-sum" title="asks the run's model for a short summary of what the agent did so far (one model call)">summarize approach</button></span>
   <span id="llm" title="model calls through the app's relay: calls in flight, output tokens per second of the whole run over the last 10 s"></span>
   <span id="meta"></span>
 </div>
 <div id="error" role="alert"></div>
+<dialog id="info"><header><b id="info-title"></b><button id="info-close" autofocus>Close</button></header><div class="facts" id="info-facts"></div><pre id="info-text"></pre></dialog>
 <div id="grid"><div id="empty">Waiting for running tasks ...</div></div>
 <script>
 "use strict";
@@ -229,6 +240,45 @@ document.querySelectorAll("#scale button").forEach((b) => b.addEventListener("cl
   scale = parseFloat(b.dataset.scale); localStorage.setItem("live-scale", String(scale)); mark("scale", "scale", scale); layout();
 }));
 mark("scale", "scale", scale);
+// One task alone: its instruction and state, and a summary of the agent's approach by the run's model.
+const dialog = document.getElementById("info");
+document.getElementById("info-close").addEventListener("click", () => dialog.close());
+dialog.addEventListener("click", (e) => { if (e.target === dialog) dialog.close(); });
+function showInfo(title, facts, text, bad) {
+  document.getElementById("info-title").textContent = title;
+  document.getElementById("info-facts").innerHTML = facts.filter((f) => f[1] !== null && f[1] !== undefined && f[1] !== "")
+    .map(([k, v]) => `<span>${esc(k)} <b>${esc(v)}</b></span>`).join("");
+  const pre = document.getElementById("info-text");
+  pre.textContent = text; pre.className = bad ? "bad" : "";
+  if (!dialog.open) dialog.showModal();
+}
+const taskUrl = `/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(onlyTask || "")}`;
+async function ask(url, options) {
+  const r = await fetch(url, options);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || data.message || `${r.status} ${r.statusText}`);
+  return data;
+}
+document.getElementById("b-info").addEventListener("click", async () => {
+  try {
+    const d = await ask(taskUrl);
+    const l = d.latest;
+    showInfo(`Task ${d.task}`, [["benchmark", d.benchmark], ["model", d.model], ["agent", d.agent], ["state", l.state + (l.phase ? ` (${l.phase})` : "")],
+      ["reward", l.reward], ["error", l.error_type], ["attempts", l.attempts], ["agent steps", d.agent_steps],
+      ["duration", l.duration_sec === null ? null : `${l.duration_sec} s`]], d.instruction || "No instruction file found for this task.");
+  } catch (e) { showInfo(`Task ${onlyTask}`, [], String(e.message || e), true); }
+});
+document.getElementById("b-sum").addEventListener("click", async (event) => {
+  const b = event.currentTarget, started = Date.now();
+  b.disabled = true;
+  const timer = setInterval(() => { b.textContent = `summarizing ... ${Math.round((Date.now() - started) / 1000)} s`; }, 500);
+  try {
+    const d = await ask(`${taskUrl}/summary`, { method: "POST" });
+    showInfo(`Approach: ${d.task}`, [["written by", d.model], ["from steps", d.steps_used === d.steps_total ? d.steps_total : `${d.steps_used} of ${d.steps_total}`],
+      ["took", `${d.latency_sec} s`]], d.summary);
+  } catch (e) { showInfo(`Approach: ${onlyTask}`, [], String(e.message || e), true); }
+  clearInterval(timer); b.disabled = false; b.textContent = "summarize approach";
+});
 if (onlyTask) { document.body.classList.add("single"); document.getElementById("layout").style.display = "none"; }
 window.addEventListener("resize", layout);
 

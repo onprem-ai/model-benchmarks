@@ -12,7 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from bench_app.service import (Bench, BenchmarkInfo, EndpointAdded, FileContent, Throughput, ModelCheck, OfferedModel, Overview,
-                               IndexRunStatus, LlmStats, RunStatus, TaskDetail, TaskPeek, TaskRow, TaskSteps)
+                               IndexRunStatus, LlmStats, RunStatus, TaskDetail, TaskPeek, TaskRow, TaskSteps, TaskSummary)
 from bench_app.store import Endpoint, Model, Run
 
 INSTRUCTIONS = """\
@@ -288,8 +288,8 @@ def build_tools(bench: "callable") -> FastMCP:
 
     @mcp.tool()
     async def task_detail(run: Run_, task: Task_) -> TaskDetail:
-        """One task: its latest attempt (and earlier ones), the end of its exception, the verifier's reward and
-        output, the agent's step count, tokens and last message, and the list of its files."""
+        """One task: its instruction (the task as the agent gets it), benchmark, model and agent, its latest
+        attempt (and earlier ones), the end of its exception, the verifier's reward and output, the agent's step count, tokens and last message, and the list of its files."""
         return await bench().task_detail(run, task)
 
     @mcp.tool()
@@ -302,6 +302,14 @@ def build_tools(bench: "callable") -> FastMCP:
         """What the agent did: its messages, reasoning, the commands it sent and what came back (clipped), per
         step, from agent/trajectory.json. Works while the task runs."""
         return await bench().task_steps(run, task, last, start)
+
+    @mcp.tool()
+    async def summarize_task(run: Run_, task: Task_) -> TaskSummary:
+        """A short summary of the agent's approach on a task (goal, approach, problems, state), written by the
+        run's own model from the task's instruction and the agent's steps. Works while the task runs. One model
+        call (up to a few minutes on a busy endpoint), sent directly: it does not count in the run's figures,
+        but it is load on the endpoint under test. Agents without a trajectory (Aider) have nothing to summarize."""
+        return await bench().summarize_task(run, task)
 
     @mcp.tool()
     async def read_task_file(
