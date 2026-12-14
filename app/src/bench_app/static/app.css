@@ -23,7 +23,7 @@ nav a.active, nav a:hover { color: var(--text); background: var(--panel2); text-
 .tp-side { display: grid; grid-template-columns: repeat(2, minmax(150px, auto)); gap: 10px 28px; padding-bottom: 14px; }
 .tp-side b { display: block; font: 600 30px/1.1 var(--mono); font-variant-numeric: tabular-nums; }
 .tp-side span { color: var(--muted); font-size: 12px; }
-.tp-chart { width: 100%; height: 400px; display: block; background: var(--panel); border: 1px solid var(--line);
+.tp-chart { width: 100%; height: 300px; display: block; background: var(--panel); border: 1px solid var(--line);
   border-radius: 10px; }
 .tl-wrap { position: relative; padding: 10px 12px; }
 .tl-wrap canvas { display: block; width: 100%; }

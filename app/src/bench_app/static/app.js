@@ -406,7 +406,7 @@ function showThroughput() {
     const g = c.getContext("2d");
     g.scale(dpr, dpr);
     const css = getComputedStyle(document.documentElement);
-    const n = 600, max = Math.max(10, ...history) * 1.9, pad = 28;  // headroom for the figures on top
+    const n = 600, max = Math.max(10, ...history) * 1.35, pad = 28;  // some headroom: the figures on top may cover half the line
     const x = (i) => pad + (i / (n - 1)) * (w - pad - 8), y = (v) => h - 18 - (v / max) * (h - 30);
     g.strokeStyle = css.getPropertyValue("--line"); g.fillStyle = css.getPropertyValue("--muted");
     g.font = "11px " + css.getPropertyValue("--mono"); g.lineWidth = 1;
