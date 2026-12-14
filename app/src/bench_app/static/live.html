@@ -127,7 +127,8 @@ function addTile(tile) {
     <div class="card-foot"></div>`;
   grid.appendChild(card);
   const term = new Terminal({ fontSize: 11, fontFamily: FONT, convertEol: true, disableStdin: true, cursorBlink: false,
-    scrollback: 2000, theme: { background: "#0a0a0a", foreground: "#c8c8c8" } });
+    scrollback: onlyTask ? 2000 : 0, theme:  // grid: only the last screen, no scroll history; one terminal: 2000 lines
+    { background: "#0a0a0a", foreground: "#c8c8c8" } });
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   term.open(card.querySelector(".card-body"));
