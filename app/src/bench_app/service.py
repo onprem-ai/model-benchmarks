@@ -212,6 +212,12 @@ class Throughput(BaseModel):
     tok_s_10s: float = Field(description="the same over the last 10 s (steadier)")
     peak_tok_s: float = Field(description="the highest second of the last 10 minutes")
     tokens_last_min: int = Field(description="output tokens in the last 60 s")
+    prefill_tok_s: float = Field(default=0.0, description="prompt tokens the endpoint computed per second, last 10 s "
+                                 "(estimated from the request size at the first token, settled with the usage; "
+                                 "prefix-cache hits left out when the endpoint reports them)")
+    prefill_peak_tok_s: float = Field(default=0.0, description="the highest prefill second of the last 10 minutes")
+    prefill_history: list[float] = Field(default_factory=list, description="prefill tokens per second, one value per "
+                                         "second, oldest first (history_seconds)")
     in_flight: int = Field(description="model calls going now")
     thinking: int = Field(description="calls in flight in their reasoning")
     writing: int = Field(description="calls in flight writing their answer or a tool call")
@@ -873,6 +879,7 @@ class Bench:
         """Output tokens per second of all runs now, from the relay. wait_seconds: return as soon as tokens start
         or stop flowing (or the wait ends)."""
         empty = {"tok_s": 0.0, "tok_s_10s": 0.0, "peak_tok_s": 0, "tokens_last_min": 0, "in_flight": 0,
+                 "prefill_tok_s": 0.0, "prefill_peak_tok_s": 0, "prefill_history": [],
                  "thinking": 0, "writing": 0, "waiting": 0, "runs": {}, "history": [], "timeline": [],
                  "per_request": [], "calls": []}
         get = ((lambda: self.relay.overall(history_seconds, timeline_seconds, calls_seconds)) if self.relay

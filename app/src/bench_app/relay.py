@@ -36,6 +36,7 @@ NOW_WINDOW = 3.0           # seconds behind "tokens per second now"
 BUCKET = 0.25              # seconds per meter bucket
 HISTORY_SEC = 600          # seconds the meter keeps
 TOKENS_PER_CHAR = 0.27
+PROMPT_TOKENS_PER_CHAR = 0.25  # the request JSON (messages, tools) to prompt tokens computed, until a run has its own
 PER_REQUEST_SEC = 60        # the per-request summary (what one user feels): calls that ended in the last minute     # first guess for a run, until its first finished calls give the real ratio
 
 
@@ -47,16 +48,42 @@ class Meter:
     def __init__(self):
         self.buckets: deque[tuple[int, dict[str, float]]] = deque()
 
-    def add(self, run_id: str, n: float, now: float | None = None) -> None:
-        if n == 0:
-            return
-        b = int((time.monotonic() if now is None else now) / BUCKET)
-        if not self.buckets or self.buckets[-1][0] != b:
+    def _at(self, b: int) -> dict[str, float] | None:
+        """The bucket with index b, made if missing (in order); None if older than the history."""
+        if not self.buckets or self.buckets[-1][0] < b:
             self.buckets.append((b, {}))
             while self.buckets and self.buckets[0][0] < b - HISTORY_SEC / BUCKET:
                 self.buckets.popleft()
-        runs = self.buckets[-1][1]
-        runs[run_id] = runs.get(run_id, 0) + n
+            return self.buckets[-1][1]
+        for i in range(len(self.buckets) - 1, -1, -1):
+            idx, runs = self.buckets[i]
+            if idx == b:
+                return runs
+            if idx < b:
+                self.buckets.insert(i + 1, (b, {}))
+                return self.buckets[i + 1][1]
+        if b < self.buckets[-1][0] - HISTORY_SEC / BUCKET:
+            return None
+        self.buckets.appendleft((b, {}))
+        return self.buckets[0][1]
+
+    def add(self, run_id: str, n: float, now: float | None = None) -> None:
+        if n == 0:
+            return
+        runs = self._at(int((time.monotonic() if now is None else now) / BUCKET))
+        if runs is not None:
+            runs[run_id] = runs.get(run_id, 0) + n
+
+    def add_span(self, run_id: str, n: float, start: float, end: float) -> None:
+        """n tokens spread evenly over the buckets from start to end (in the past, e.g. a call's prefill)."""
+        first, last = int(start / BUCKET), int(end / BUCKET)
+        if n == 0 or last < first:
+            return
+        share = n / (last - first + 1)
+        for b in range(first, last + 1):
+            runs = self._at(b)
+            if runs is not None:
+                runs[run_id] = runs.get(run_id, 0) + share
 
     def _sum(self, window: float, now: float | None) -> dict[str, float]:
         """Tokens per run over the last `window` seconds of whole buckets (the bucket filling now is left out)."""
@@ -200,6 +227,8 @@ class Call:
     first_content: float | None = None
     ended: float | None = None
     chunks: int = 0                 # streamed pieces
+    prompt_chars: int = 0           # size of the request's messages and tools (JSON): the prefill estimate
+    prefill_metered: float = 0.0    # prompt tokens estimated at the first token; the usage settles them
     metered: float = 0.0            # output tokens estimated from the text while streaming; the usage gives the count
     reasoning: str = ""             # tail of the reasoning text
     content: str = ""               # tail of the answer text
@@ -268,6 +297,8 @@ class Relay:
         self.inflight: dict[str, Call] = {}
         self.last: dict[tuple[str, str], Call] = {}           # (run, task) -> latest call
         self.meter = Meter()                                   # output tokens of all runs, for throughput
+        self.prefill_meter = Meter()                           # prompt tokens computed (prefill), for throughput
+        self.prompt_tokens_per_char: dict[str, float] = {}     # per run: request size to prompt tokens computed
         self.timeline = Timeline()                             # per agent and second: phase and tokens
         self.tokens_per_char: dict[str, float] = {}           # run -> learnt from its finished calls' usage
 
@@ -351,7 +382,8 @@ class Relay:
         body["stream"] = True
         body["stream_options"] = {**(body.get("stream_options") or {}), "include_usage": True}
         call = Call(call_id=secrets.token_hex(8), run_id=run_id, task=self._task(target, request, body),
-                    started=time.monotonic(), started_at=_now())
+                    started=time.monotonic(), started_at=_now(),
+                    prompt_chars=len(json.dumps(body.get("messages") or [])) + len(json.dumps(body.get("tools") or [])))
         self.inflight[call.call_id] = call
         self.timeline.add_call(call)
         if call.task:
@@ -372,6 +404,7 @@ class Relay:
                     whole = json.loads(data)
                     call.usage = whole.get("usage")
                     call.first_token = call.first_content = time.monotonic()
+                    self._prefilled(call)
                     choice = (whole.get("choices") or [{}])[0]
                     call.finish_reason = choice.get("finish_reason")
                     text = (choice.get("message") or {}).get("content") or ""
@@ -402,6 +435,7 @@ class Relay:
                 call.chunks += 1
                 if call.first_token is None:
                     call.first_token = now
+                    self._prefilled(call)
                 chars = len(reasoning or "") + len(content or "") + sum(
                     len((t.get("function") or {}).get("arguments") or "") + len((t.get("function") or {}).get("name") or "")
                     for t in tool_calls or [])
@@ -504,12 +538,32 @@ class Relay:
             whole["system_fingerprint"] = acc["system_fingerprint"]
         return JSONResponse(whole)
 
+    def _prefilled(self, call: Call) -> None:
+        """The first token: the prompt is processed. Its tokens, estimated from the request's size, go over the
+        time the call waited (queue and prefill), as the endpoint's prefill throughput."""
+        call.prefill_metered = call.prompt_chars * self.prompt_tokens_per_char.get(call.run_id, PROMPT_TOKENS_PER_CHAR)
+        self.prefill_meter.add_span(call.run_id, call.prefill_metered, call.started, call.first_token)
+
+    def _settle_prefill(self, call: Call) -> None:
+        """The usage: prompt tokens minus those the endpoint took from its prefix cache (when it says so)."""
+        usage = call.usage or {}
+        prompt = usage.get("prompt_tokens")
+        if not prompt or call.first_token is None:
+            return
+        computed = prompt - ((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        self.prefill_meter.add_span(call.run_id, computed - call.prefill_metered, call.started, call.first_token)
+        if call.prompt_chars >= 1000:
+            ratio = computed / call.prompt_chars
+            old = self.prompt_tokens_per_char.get(call.run_id)
+            self.prompt_tokens_per_char[call.run_id] = ratio if old is None else 0.8 * old + 0.2 * ratio
+
     async def _finish(self, call: Call, status: int | None = None, error: str | None = None) -> None:
         call.ended = time.monotonic()
         if status is not None:
             call.status = status
         call.error = error or call.error
         self.inflight.pop(call.call_id, None)
+        self._settle_prefill(call)
         counted = (call.usage or {}).get("completion_tokens") or 0
         if counted:
             self.meter.add(call.run_id, counted - call.metered)  # settle the estimate with the endpoint's count
@@ -535,9 +589,12 @@ class Relay:
         for c in inflight:
             per_run.setdefault(c.run_id, 0.0)
         hist = self.meter.history(HISTORY_SEC, now)
+        prefill = [round(v) for v in self.prefill_meter.history(HISTORY_SEC, now)]
         return {"tok_s": self.meter.rate(NOW_WINDOW, None, now),
                 "tok_s_10s": self.meter.rate(THROUGHPUT_WINDOW, None, now),
                 "peak_tok_s": max(hist), "tokens_last_min": round(sum(hist[-60:])),
+                "prefill_tok_s": self.prefill_meter.rate(THROUGHPUT_WINDOW, None, now),
+                "prefill_peak_tok_s": max(prefill), "prefill_history": prefill[-history_seconds:] if history_seconds else [],
                 "in_flight": len(inflight), "thinking": sum(c.phase == "thinking" for c in inflight),
                 "writing": sum(c.phase == "writing" for c in inflight),
                 "waiting": sum(c.phase == "waiting" for c in inflight),

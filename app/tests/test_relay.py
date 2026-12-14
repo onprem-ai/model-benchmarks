@@ -21,6 +21,28 @@ def test_timeline_shows_per_second_what_an_agents_calls_do():
     assert tl.rows(15, now=2000.0) == []  # long gone
 
 
+def test_meter_spreads_tokens_over_a_past_interval():
+    m = Meter()
+    m.add("r", 10, now=105.1)
+    m.add_span("r", 40, 100.0, 101.9)  # buckets 400..407, before the one already there
+    m.add_span("r", 8, 105.0, 105.4)   # buckets 420, 421: one exists
+    assert m.history(6, now=106.0) == [20.0, 20.0, 0.0, 0.0, 0.0, 18.0]
+    assert [b for b, _ in m.buckets] == sorted(b for b, _ in m.buckets)
+
+
+def test_prefill_is_estimated_at_the_first_token_and_settled_by_the_usage():
+    from bench_app.relay import Relay
+    relay = Relay.__new__(Relay)
+    relay.prefill_meter, relay.prompt_tokens_per_char = Meter(), {}
+    call = Call(call_id="c", run_id="r", task=None, started=100.0, started_at="", first_token=102.0, prompt_chars=8000)
+    relay._prefilled(call)  # 8000 chars * 0.25 = 2000 tokens over 100.0 .. 102.0
+    assert round(sum(relay.prefill_meter.history(5, now=103.0))) == 2000
+    call.usage = {"prompt_tokens": 3000, "prompt_tokens_details": {"cached_tokens": 2400}}
+    relay._settle_prefill(call)  # only 600 computed: the rest came from the prefix cache
+    assert round(sum(relay.prefill_meter.history(5, now=103.0))) == 600
+    assert relay.prompt_tokens_per_char["r"] == 600 / 8000
+
+
 def test_speeds_give_each_finished_calls_decode_speed_and_ttft():
     tl = Timeline()
     ok = Call(call_id="a", run_id="r", task="t", started=100.0, started_at="", first_token=102.0, ended=106.0,

@@ -205,7 +205,7 @@ async def throughput_live(ws: WebSocket):
             second = int(time.monotonic())
             new_second = first or second != last_second  # the timeline and the history point: once a second
             try:
-                t = await bench.throughput(history_seconds=600 if first else 1,
+                t = await bench.throughput(history_seconds=600 if first or new_second else 1,
                                            timeline_seconds=TIMELINE_SEC if new_second else 0,
                                            calls_seconds=TIMELINE_SEC if new_second else 0)
             except Exception:  # one bad tick must not close the page's stream: log it once, try again
@@ -215,9 +215,10 @@ async def throughput_live(ws: WebSocket):
                 await asyncio.sleep(1)
                 continue
             failing = False
-            message = {"type": "throughput", **t.model_dump(exclude={"history", "changed", "timeline", "calls"})}
+            message = {"type": "throughput", **t.model_dump(exclude={"history", "changed", "timeline", "calls", "prefill_history"})}
             if new_second:
                 message["timeline"] = [r.model_dump() for r in t.timeline]
+                message["prefill_history"] = t.prefill_history  # whole: a call's prefill is settled afterwards
                 message["calls"] = [[c.ago_sec, c.tok_s, c.ttft_sec, c.tokens] for c in t.calls]  # compact
                 if first:
                     message["history"] = t.history

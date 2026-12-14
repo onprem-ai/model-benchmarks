@@ -160,7 +160,8 @@ function showThroughput() {
   setNav("throughput");
   view.innerHTML = `<h1>Throughput</h1>
     <div class="tp-stage"><canvas class="tp-chart" id="tp-chart"></canvas>
-    <div class="tp-hero"><div><div class="tp-big idle" id="tp-now">0</div><div class="tp-unit">tokens / second now</div></div>
+    <div class="tp-hero"><div><div class="tp-big idle" id="tp-now">0</div><div class="tp-unit">generated tokens / second now</div></div>
+      <div><div class="tp-big pf idle" id="tp-pf">0</div><div class="tp-unit">prefill tokens / second (10 s)</div></div>
       <div class="tp-side">
         <div><b id="tp-10s">0</b><span>tok/s, last 10 s</span></div>
         <div><b id="tp-peak">0</b><span>peak second, 10 min</span></div>
@@ -199,7 +200,9 @@ function showThroughput() {
     <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
     <p class="muted" id="tp-state" style="font-size:12px"></p>`;
   const el = (id) => document.getElementById(id);
+  const PREFILL_COLOR = "#f5b74e";  // as prefill in the agents' timeline
   const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
+  let prefill = [];
   let history = [], shown = 0, target = 0, raf = null, timeline = [], tlLayout = null, calls = [];
   // Per request: decode speed bands (tok/s) and TTFT bands (s); sources in the note under the charts
   const SPEED_BANDS = [[0, 5, "#ff6b6b", "slower than reading"], [5, 10, "#ff9f43", "reading pace"],
@@ -407,16 +410,26 @@ function showThroughput() {
     g.scale(dpr, dpr);
     const css = getComputedStyle(document.documentElement);
     const n = 600, max = Math.max(10, ...history) * 1.35, pad = 28;  // some headroom: the figures on top may cover half the line
+    const pmax = Math.max(10, ...prefill) * 1.35;
     const x = (i) => pad + (i / (n - 1)) * (w - pad - 8), y = (v) => h - 18 - (v / max) * (h - 30);
+    const py = (v) => h - 18 - (v / pmax) * (h - 30);
     g.strokeStyle = css.getPropertyValue("--line"); g.fillStyle = css.getPropertyValue("--muted");
     g.font = "11px " + css.getPropertyValue("--mono"); g.lineWidth = 1;
     for (const f of [0.25, 0.5, 0.75, 1]) {
       const v = (max / 1.15) * f;
       g.beginPath(); g.moveTo(pad, y(v)); g.lineTo(w - 8, y(v)); g.stroke();
       g.fillText(fmt(v), 4, y(v) - 3);
+      g.textAlign = "right"; g.fillStyle = PREFILL_COLOR;
+      g.fillText(fmt((pmax / max) * v), w - 12, y(v) - 3);
+      g.textAlign = "left"; g.fillStyle = css.getPropertyValue("--muted");
     }
     for (const [label, i] of [["-10 min", 0], ["-5 min", 300], ["now", n - 1]])
       g.fillText(label, Math.min(x(i), w - 30), h - 4);
+    const pf = prefill.slice(-n), poff = n - pf.length;
+    if (pf.some((v) => v > 0)) {
+      g.beginPath(); pf.forEach((v, i) => (i ? g.lineTo : g.moveTo).call(g, x(poff + i), py(v)));
+      g.strokeStyle = PREFILL_COLOR; g.globalAlpha = 0.85; g.lineWidth = 1.2; g.stroke(); g.globalAlpha = 1;
+    }
     const pts = history.slice(-n), off = n - pts.length;
     if (!pts.length) return;
     const accent = css.getPropertyValue("--accent").trim();
@@ -445,6 +458,9 @@ function showThroughput() {
       if (m.history) history = m.history;
       if (m.second !== undefined) { history.push(m.second); if (history.length > 600) history.shift(); }
       target = m.tok_s;
+      el("tp-pf").textContent = fmt(m.prefill_tok_s || 0);
+      el("tp-pf").classList.toggle("idle", !m.prefill_tok_s);
+      if (m.prefill_history) prefill = m.prefill_history;
       if (!raf) raf = requestAnimationFrame(ease);
       el("tp-10s").textContent = fmt(m.tok_s_10s);
       el("tp-peak").textContent = fmt(m.peak_tok_s);
