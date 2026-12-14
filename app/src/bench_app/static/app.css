@@ -16,11 +16,11 @@ nav a.active, nav a:hover { color: var(--text); background: var(--panel2); text-
 .tp-stage { position: relative; margin: 8px 0 18px; }
 .tp-cross { position: absolute; top: 1px; bottom: 20px; width: 1px; background: rgba(230,230,230,.35); pointer-events: none; display: none; z-index: 3; }
 #tp-tip { z-index: 4; }
-.tp-hero { position: absolute; top: 18px; left: 64px; right: 24px; display: flex; align-items: flex-end; gap: 32px;
+.tp-hero { position: absolute; top: 18px; left: 64px; right: 24px; display: flex; align-items: flex-end; gap: 72px;
   flex-wrap: wrap; pointer-events: none; text-shadow: 0 0 12px var(--panel), 0 0 4px var(--panel); }
 .tp-big { font: 700 clamp(44px, 6.8vw, 120px)/0.9 var(--mono); letter-spacing: -0.04em; color: var(--text);
   font-variant-numeric: tabular-nums; transition: color 0.4s; }
-.tp-big { margin-bottom: -0.09em; width: calc(6 * (1ch - 0.04em)); white-space: nowrap; }  /* room for 6 digits: what is right of it stays put */
+.tp-big { margin-bottom: -0.09em; width: calc(5 * (1ch - 0.04em)); white-space: nowrap; }  /* room for 5 digits: what is right of it stays put */
 /* the negative margin takes the digits' own space below: the label sits as close as under the small figures */
 .tp-big.pf { color: #f5b74e; }
 .tp-big .lead { opacity: 0.2; }  /* leading zeros: 80% transparent */

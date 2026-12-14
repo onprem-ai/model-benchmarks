@@ -417,9 +417,9 @@ function showThroughput() {
       const node = el(id);
       if (!node) { raf = null; return; }
       const digits = String(Math.round(dial.shown));  // large: no thousands separator
-      if (digits !== dial.text) {  // six places: leading zeros, faint, fill the box
+      if (digits !== dial.text) {  // five places: leading zeros, faint, fill the box
         dial.text = digits;
-        node.innerHTML = `<span class="lead">${"0".repeat(Math.max(0, 6 - digits.length))}</span>${digits}`;
+        node.innerHTML = `<span class="lead">${"0".repeat(Math.max(0, 5 - digits.length))}</span>${digits}`;
       }
       node.classList.toggle("idle", dial.goal === 0 && dial.shown < 0.5);
     }
