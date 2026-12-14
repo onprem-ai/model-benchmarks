@@ -171,6 +171,9 @@ class Store:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.keys_dir.mkdir(mode=0o700, exist_ok=True)
         async with aiosqlite.connect(self.db_path) as db:
+            # WAL: readers never wait for a writer, and a commit needs one sync instead of several (the relay
+            # writes a row per model call; on a busy ZFS pool the default journal took seconds per write)
+            await db.execute("PRAGMA journal_mode = WAL")
             await db.executescript(SCHEMA)
             for table, column, kind in MIGRATIONS:
                 columns = [r[1] for r in await (await db.execute(f"PRAGMA table_info({table})")).fetchall()]
@@ -178,13 +181,20 @@ class Store:
                     await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
             await db.commit()
 
+    @staticmethod
+    async def _tune(db: aiosqlite.Connection) -> None:
+        await db.execute("PRAGMA busy_timeout = 10000")
+        await db.execute("PRAGMA synchronous = NORMAL")  # with WAL: durable except the last commits on power loss
+
     async def _rows(self, query: str, params: tuple = ()) -> list[dict]:
         async with aiosqlite.connect(self.db_path) as db:
+            await self._tune(db)
             db.row_factory = aiosqlite.Row
             return [dict(r) for r in await (await db.execute(query, params)).fetchall()]
 
     async def _write(self, query: str, params: tuple) -> None:
         async with aiosqlite.connect(self.db_path) as db:
+            await self._tune(db)
             await db.execute("PRAGMA foreign_keys = ON")
             await db.execute(query, params)
             await db.commit()

@@ -51,7 +51,7 @@
 <body>
 <div id="top">
   <b id="title">live</b><span id="status">connecting</span>
-  <span class="ctrl" id="layout"><button data-cols="0" class="active">auto</button><button data-cols="2">2</button><button data-cols="3">3</button><button data-cols="4">4</button></span>
+  <span class="ctrl" id="layout"><button data-cols="0" class="active">auto</button><button data-cols="2">2</button><button data-cols="3">3</button><button data-cols="4">4</button><button data-cols="5">5</button><button data-cols="6">6</button></span>
   <span class="ctrl" id="scale" title="font size: every terminal shows 80 columns across its width, scaled by this"><button data-scale="0.6">60%</button><button data-scale="0.8">80%</button><button data-scale="1">100%</button><button data-scale="1.2">120%</button><button data-scale="1.4">140%</button></span>
   <span id="llm" title="model calls through the app's relay: calls in flight, output tokens per second of the whole run over the last 10 s"></span>
   <span id="meta"></span>
@@ -86,9 +86,23 @@ function fontFor(width) {
   return Math.max(5, Math.min(40, Math.floor((width / (COLUMNS * CHAR_RATIO)) * scale * 2) / 2));
 }
 
+// auto: the column count whose tiles come out largest on this window, for tiles about as wide as a terminal
+// (TILE_ASPECT width:height); 20 tasks on a wide screen give 5 x 4, on a tall one 4 x 5
+const TILE_ASPECT = 1.6;
+function autoCols(n) {
+  const w = grid.clientWidth || window.innerWidth, h = grid.clientHeight || window.innerHeight;
+  let best = 1, bestSize = 0;
+  for (let c = 1; c <= n; c++) {
+    const r = Math.ceil(n / c);
+    const size = Math.min(w / c / TILE_ASPECT, h / r);  // the tile height a terminal-shaped tile can use
+    if (size > bestSize + 0.5) { best = c; bestSize = size; }
+  }
+  return best;
+}
+
 function layout() {
   const n = Math.max(tiles.size, 1);
-  const c = onlyTask ? 1 : (cols || Math.min(4, Math.ceil(Math.sqrt(n * 1.6))));
+  const c = onlyTask ? 1 : (cols || autoCols(n));
   const r = Math.ceil(n / c);
   grid.style.gridTemplateColumns = `repeat(${c}, minmax(0, 1fr))`;
   grid.style.gridTemplateRows = `repeat(${r}, minmax(0, 1fr))`;

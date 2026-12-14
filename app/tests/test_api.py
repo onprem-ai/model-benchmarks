@@ -72,7 +72,7 @@ async def client(tmp_path, work):
     task = asyncio.create_task(lifespan())
     await started.wait()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://app") as c:
-        c.app_store, c.app_bench = app.state.store, app.state.bench
+        c.app_store, c.app_bench, c.app_bench_app = app.state.store, app.state.bench, app
         yield c
     stop.set()
     await task

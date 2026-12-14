@@ -454,7 +454,7 @@ class Relay:
         hist = self.meter.history(HISTORY_SEC, now)
         return {"tok_s": self.meter.rate(NOW_WINDOW, None, now),
                 "tok_s_10s": self.meter.rate(THROUGHPUT_WINDOW, None, now),
-                "peak_tok_s": max(hist), "tokens_last_min": sum(hist[-60:]),
+                "peak_tok_s": max(hist), "tokens_last_min": round(sum(hist[-60:])),
                 "in_flight": len(inflight), "thinking": sum(c.phase == "thinking" for c in inflight),
                 "writing": sum(c.phase == "writing" for c in inflight),
                 "waiting": sum(c.phase == "waiting" for c in inflight),

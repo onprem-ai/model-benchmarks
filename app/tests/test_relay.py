@@ -195,6 +195,22 @@ async def test_throughput_reports_all_runs_and_a_history(client):
     assert round(sum(sum(runs.values()) for _, runs in meter.buckets), 6) == 5  # estimated from the text, settled to usage
 
 
+async def test_throughput_streams_with_fractional_token_estimates(client):
+    import time
+    meter = client.app_bench.relay.meter
+    now = time.monotonic()
+    for i in range(40):  # estimates are fractions of tokens: the figures must still validate
+        meter.add("run-x", 2.7, now - 5 + i * 0.1)
+    err, t = await call(client, "throughput", history_seconds=10)
+    assert not err, t
+    assert isinstance(t["tokens_last_min"], int) and t["tokens_last_min"] == 108
+    from starlette.testclient import TestClient
+    with TestClient(client.app_bench_app).websocket_connect("/api/throughput/live") as ws:
+        first = ws.receive_json()
+        assert first["type"] == "throughput" and len(first["history"]) == 600 and first["tokens_last_min"] == 108
+        assert ws.receive_json()["type"] == "throughput"  # and it keeps going
+
+
 @respx.mock
 async def test_a_benchmark_for_another_architecture_is_refused(client):
     mock_harbor()

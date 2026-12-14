@@ -4,6 +4,9 @@
 
 const view = document.getElementById("view");
 let timer = null;
+// The run page refreshes every few seconds; a slider value not applied yet survives that (and a drag is not cut).
+let pendingConc = null;   // { run, value }
+let sliderHeld = false;
 let throughputSocket = null;
 let benchmarks = [];
 
@@ -266,6 +269,8 @@ async function showRun(runId) {
     api(`/api/runs/${encodeURIComponent(runId)}/llm?by_task=true`).catch(() => null)]);
   const r = d.run;
   const active = ACTIVE.has(r.state);
+  if (pendingConc && (pendingConc.run !== r.run_id || pendingConc.value === d.concurrency || !active)) pendingConc = null;
+  const pending = pendingConc ? pendingConc.value : null;
   const c = d.counts || {};
   let html = `<div class="row" style="justify-content:space-between">
     <div><h1>${esc(d.benchmark.title)} <span class="muted">·</span> ${esc(d.model.name)}</h1>
@@ -284,8 +289,8 @@ async function showRun(runId) {
   if (r.outcome === "failed") html += `<div class="note err">Every finished task ended in an error, so the score is no result. Usually the setup is the cause, not the model: open a task below for its exception, fix the cause, then Retry errors.</div>`;
   html += `<div class="panel row" style="justify-content:space-between">
     <div class="conc"><label for="conc" style="display:inline">Tasks at once</label>
-      <input id="conc" type="range" min="1" max="64" value="${d.concurrency ?? 1}" ${active && d.concurrency ? "" : "disabled"}>
-      <output id="conc-out">${d.concurrency ?? "–"}</output>
+      <input id="conc" type="range" min="1" max="64" value="${pending ?? d.concurrency ?? 1}" ${active && d.concurrency ? "" : "disabled"}>
+      <output id="conc-out">${pending !== null ? `${pending} <span class="muted">(now ${d.concurrency}, click Apply)</span>` : d.concurrency ?? "–"}</output>
       <button id="conc-apply" ${active && d.concurrency ? "" : "disabled"} title="${active ? "" : "the run is not active"}">Apply</button></div>
     <div class="row">
       <button data-act="pause" ${r.state === "running" || r.state === "queued" ? "" : "disabled"}>Pause</button>
@@ -326,10 +331,20 @@ async function showRun(runId) {
   }
   view.innerHTML = html + "</tbody></table></div>";
   const slider = document.getElementById("conc");
-  slider.addEventListener("input", () => (document.getElementById("conc-out").textContent = slider.value));
+  slider.addEventListener("input", () => {
+    const changed = parseInt(slider.value, 10) !== d.concurrency;
+    pendingConc = changed ? { run: r.run_id, value: parseInt(slider.value, 10) } : null;
+    document.getElementById("conc-out").innerHTML = changed
+      ? `${slider.value} <span class="muted">(now ${d.concurrency}, click Apply)</span>` : slider.value;
+  });
+  slider.addEventListener("pointerdown", () => (sliderHeld = true));
+  window.addEventListener("pointerup", () => (sliderHeld = false), { once: true });
   document.getElementById("conc-apply").addEventListener("click", async () => {
-    try { await api(`/api/runs/${r.run_id}/concurrency`, { method: "POST", body: { concurrency: parseInt(slider.value, 10) } }); toast(`Tasks at once: ${slider.value}`); route(); }
-    catch (error) { toast(error.message, true); }
+    try {
+      await api(`/api/runs/${r.run_id}/concurrency`, { method: "POST", body: { concurrency: parseInt(slider.value, 10) } });
+      pendingConc = null;
+      toast(`Tasks at once: ${slider.value}`); route();
+    } catch (error) { toast(error.message, true); }
   });
   view.querySelectorAll("[data-act]").forEach((button) => button.addEventListener("click", async () => {
     const act = button.dataset.act;
@@ -340,7 +355,9 @@ async function showRun(runId) {
       route();
     } catch (error) { toast(error.message, true); }
   }));
-  if (active) timer = setTimeout(route, 3000);
+  // refresh, but never under a finger on the slider
+  const refresh = () => (sliderHeld ? (timer = setTimeout(refresh, 500)) : route());
+  if (active) timer = setTimeout(refresh, 3000);
 }
 
 // ------------------------------------------------------------------ endpoints and models
