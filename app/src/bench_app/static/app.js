@@ -180,7 +180,7 @@ function showThroughput() {
       <p>TTFT: under 1 s the flow of thought holds, over 10 s attention is lost
       (<a href="https://www.nngroup.com/articles/response-times-3-important-limits/" target="_blank">Nielsen</a>); agents send long
       contexts, so prefill takes longer.</p>
-      <form method="dialog"><button>Close</button></form></dialog>
+      <form method="dialog"><button autofocus>Close</button></form></dialog>
     <div class="pr-wrap">
       <div class="pr-gauges">
         <div class="panel pr-gauge"><canvas id="pr-g-speed" height="112"></canvas>
