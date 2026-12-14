@@ -15,7 +15,7 @@ client of the same service.
 | `start_run` | one benchmark for one model (`limit` for a quick test) |
 | `start_index_run`, `index_run_status`, `cancel_index_run` | the whole index for a model: one benchmark after the other |
 | `llm_stats` | the run's model calls: TTFT, tokens per second, tokens; per task with `by_task` |
-| `throughput` | output tokens per second of all runs together now, per run, a history per second, per agent timeline, speed and TTFT per call |
+| `throughput` | output tokens per second of all runs together now, per run, a history per second, a timeline of the requests in lanes, speed and TTFT per call |
 | `run_status` | progress, score, errors by type, ETA, a hint; `wait_seconds` returns as soon as something changes |
 | `set_concurrency`, `pause_run`, `resume_run`, `cancel_run`, `retry_errors` | control a run while it goes |
 | `list_tasks`, `task_detail`, `task_steps`, `read_task_file`, `peek_task` | a task's exception, verifier output, agent steps, files and live terminal, without a shell |
@@ -36,8 +36,8 @@ For a human:
   3 seconds), a chart of the last 10 minutes, the calls in flight and the runs by tokens per second.
   Per request (what one user would feel): a gauge with the median decode speed per call of the last minute
   and its spread, each call of the last 5 minutes as a dot (speed and TTFT) over reference ranges (reading
-  speed, interactive targets, response-time limits). Agents: per agent and second, prefill, thinking and
-  writing, brighter with more tokens.
+  speed, interactive targets, response-time limits). Requests: packed into lanes (as many busy lanes as
+  calls in flight), per second time to first token, thinking and writing, brighter with more tokens.
 
 ## How it works
 
