@@ -194,7 +194,7 @@ function showThroughput() {
   let history = [], shown = 0, target = 0, raf = null, timeline = [], tlLayout = null, calls = [], perReq = null;
   // Per request: decode speed bands (tok/s) and TTFT bands (s); sources in the note under the charts
   const SPEED_BANDS = [[0, 5, "#ff6b6b", "slower than reading"], [5, 10, "#ff9f43", "reading pace"],
-    [10, 20, "#f5d04e", "comfortable to read"], [20, 40, "#9be37a", "faster than reading"], [40, Infinity, "#3ecf8e", "interactive target met"]];
+    [10, 20, "#f5d04e", "comfortable to read"], [20, 40, "#9be37a", "faster than reading"], [40, Infinity, "#3ecf8e", "interactive target"]];
   const TTFT_BANDS = [[0, 1, "#3ecf8e", "flow holds"], [1, 10, "#f5b74e", "noticeable wait"], [10, Infinity, "#ff6b6b", "attention lost"]];
   const bandOf = (bands, v) => bands.find(([a, b]) => v >= a && v < b) || bands[bands.length - 1];
   const SP_LO = 1, TT_LO = 0.1;
@@ -212,7 +212,7 @@ function showThroughput() {
   const drawGauge = () => {
     const cv = canvas2d("pr-gauge");
     if (!cv) return;
-    const { g, w, h } = cv, cx = w / 2, cy = h - 16, r = Math.min(w / 2 - 24, h - 30), hi = 200;
+    const { g, w, h } = cv, cx = w / 2, cy = h - 16, r = Math.min(w / 2 - 30, h - 34), hi = 200;
     const ang = (v) => Math.PI + Math.PI * logPos(v, SP_LO, hi);
     for (const [a, b, col] of SPEED_BANDS) {
       g.beginPath(); g.arc(cx, cy, r, ang(Math.max(a, SP_LO)), ang(Math.min(b, hi)));
@@ -222,8 +222,9 @@ function showThroughput() {
     g.fillStyle = "#8b95a1";
     for (const v of [1, 5, 10, 20, 40, 100, 200]) {
       const a = ang(v);
-      g.fillText(String(v), cx + Math.cos(a) * (r + 14) - 8, cy + Math.sin(a) * (r + 14) + 4);
+      g.textAlign = "center"; g.fillText(String(v), cx + Math.cos(a) * (r + 16), cy + Math.sin(a) * (r + 16) + 4);
     }
+    g.textAlign = "left";
     const p = perReq;
     if (p && p.tok_s_p10 != null) {  // the spread of the last minute, then the median as the needle
       g.beginPath(); g.arc(cx, cy, r, ang(p.tok_s_p10), Math.max(ang(p.tok_s_p90), ang(p.tok_s_p10) + 0.02));
@@ -238,7 +239,7 @@ function showThroughput() {
     el("pr-big").style.color = band ? band[2] : "";
     el("pr-band").textContent = band ? band[3] : "no finished calls in the last minute";
     el("pr-band").style.color = band ? band[2] : "";
-    el("pr-figs").innerHTML = p && p.calls ? `slowest tenth below ${Math.round(p.tok_s_p10)} · fastest above ${Math.round(p.tok_s_p90)} tok/s<br>` +
+    el("pr-figs").innerHTML = p && p.calls ? `spread (p10 to p90): ${Math.round(p.tok_s_p10)} to ${Math.round(p.tok_s_p90)} tok/s<br>` +
       `TTFT median ${p.ttft_p50.toFixed(1)} s · p90 ${p.ttft_p90.toFixed(1)} s · ${p.calls} calls` : "";
   };
   const scatter = (id, bands, lo, hiMin, value, unit, ticks) => {  // calls over the last 5 minutes on a log scale
