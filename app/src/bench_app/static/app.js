@@ -194,7 +194,7 @@ function showThroughput() {
     </div>
     <h2>Agents: where the tokens go</h2>
     <div class="panel tl-wrap"><canvas id="tp-tl" height="60"></canvas><div class="tl-tip" id="tp-tl-tip"></div></div>
-    <div class="tl-legend"><span><i style="background:#f5b74e"></i>prefill</span>
+    <div class="tl-legend"><span><i style="background:#f5b74e"></i>time to first token</span>
       <span><i style="background:#b38cff"></i>thinking</span><span><i style="background:#5aa9ff"></i>writing (answer, tool calls)</span>
       <span>brighter: more tokens in that second</span><span>blank: no model call (the agent runs commands or waits)</span></div>
     <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
@@ -388,7 +388,7 @@ function showThroughput() {
     const i = Math.floor((x - LEFT) / tlLayout.cw);
     if (!slot || i < 0 || i >= tlLayout.n) { tip.style.display = "none"; return; }
     const r = slot.rows.find((row) => row.phases[i] !== ".") || slot.rows[slot.rows.length - 1];
-    const ph = { ".": "no model call", p: "prefill", t: "thinking", w: "writing" }[r.phases[i]];
+    const ph = { ".": "no model call", p: "time to first token", t: "thinking", w: "writing" }[r.phases[i]];
     tip.textContent = `${r.task ?? "(not attributed)"} · ${tlLayout.n - 1 - i} s ago · ${ph}` + (r.tokens[i] ? ` · ${r.tokens[i]} tok` : "");
     tip.style.display = "block";
     tip.style.left = `${Math.min(x + 16, box.width - tip.offsetWidth)}px`; tip.style.top = `${y + 18}px`;
