@@ -158,7 +158,7 @@ async function startIndexRun(modelId, name) {
 // ------------------------------------------------------------------ throughput
 function showThroughput() {
   setNav("throughput");
-  view.innerHTML = `
+  view.innerHTML = `<div class="tp-page">
     <div class="tp-stage"><canvas class="tp-chart" id="tp-chart"></canvas>
     <div class="tp-cross" id="tp-cross"></div><div class="tl-tip" id="tp-tip"></div>
     <div class="tp-hero"><div><div class="tp-big idle" id="tp-now">0</div><div class="tp-unit">generated tokens / second now</div></div>
@@ -199,7 +199,7 @@ function showThroughput() {
       <span><i style="background:#b38cff"></i>thinking</span><span><i style="background:#5aa9ff"></i>writing (answer, tool calls)</span>
       <span>brighter: more tokens in that second</span><span>blank: no model call (the agent runs commands or waits)</span></div>
     <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
-    <p class="muted" id="tp-state" style="font-size:12px"></p>`;
+    <p class="muted" id="tp-state" style="font-size:12px"></p></div>`;
   const el = (id) => document.getElementById(id);
   const PREFILL_COLOR = "#f5b74e";  // as prefill in the agents' timeline
   const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
@@ -433,22 +433,22 @@ function showThroughput() {
     const g = c.getContext("2d");
     g.scale(dpr, dpr);
     const css = getComputedStyle(document.documentElement);
-    const n = 600, max = Math.max(10, ...history) * 1.35, pad = 28;  // some headroom: the figures on top may cover half the line
+    const n = 600, max = Math.max(10, ...history) * 1.35, pad = 52;  // some headroom: the figures on top may cover half the line
     const pmax = Math.max(10, ...prefill) * 1.35;
-    const x = (i) => pad + (i / (n - 1)) * (w - pad - 8), y = (v) => h - 18 - (v / max) * (h - 30);
+    const x = (i) => pad + (i / (n - 1)) * (w - pad - 24), y = (v) => h - 18 - (v / max) * (h - 30);
     const py = (v) => h - 18 - (v / pmax) * (h - 30);
     g.strokeStyle = css.getPropertyValue("--line"); g.fillStyle = css.getPropertyValue("--muted");
     g.font = "11px " + css.getPropertyValue("--mono"); g.lineWidth = 1;
     for (const f of [0.25, 0.5, 0.75, 1]) {
       const v = (max / 1.15) * f;
-      g.beginPath(); g.moveTo(pad, y(v)); g.lineTo(w - 8, y(v)); g.stroke();
-      g.fillText(fmt(v), 4, y(v) - 3);
+      g.beginPath(); g.moveTo(pad, y(v)); g.lineTo(w - 24, y(v)); g.stroke();
+      g.fillText(fmt(v), 24, y(v) - 3);
       g.textAlign = "right"; g.fillStyle = PREFILL_COLOR;
-      g.fillText(fmt((pmax / max) * v), w - 12, y(v) - 3);
+      g.fillText(fmt((pmax / max) * v), w - 28, y(v) - 3);
       g.textAlign = "left"; g.fillStyle = css.getPropertyValue("--muted");
     }
     for (const [label, i] of [["-10 min", 0], ["-5 min", 300], ["now", n - 1]])
-      g.fillText(label, Math.min(x(i), w - 30), h - 4);
+      g.fillText(label, Math.min(x(i), w - 46), h - 4);
     // one dot per second, and a 30 s moving average at half opacity, for each series
     const avg = (vs) => vs.map((_, i) => { const w = vs.slice(Math.max(0, i - 29), i + 1); return w.reduce((t, v) => t + v, 0) / w.length; });
     const series = (vs, yf, color) => {
@@ -462,7 +462,7 @@ function showThroughput() {
     const pf = prefill.slice(-n);
     if (pf.some((v) => v > 0)) series(pf, py, PREFILL_COLOR);
     const pts = history.slice(-n);
-    chartLayout = { x0: pad, x1: w - 8, n, gen: pts, genAvg: avg(pts), pf, pfAvg: avg(pf) };  // for the tooltip
+    chartLayout = { x0: pad, x1: w - 24, n, gen: pts, genAvg: avg(pts), pf, pfAvg: avg(pf) };  // for the tooltip
     if (pts.length) series(pts, y, css.getPropertyValue("--text").trim());  // white, as the large number
   };
   el("tp-chart").addEventListener("mousemove", (event) => {  // the second under the mouse
