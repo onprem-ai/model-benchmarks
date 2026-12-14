@@ -43,7 +43,8 @@
   .mtext { flex: 1 1 auto; min-height: 0; overflow: hidden; margin: 0; padding: 0 6px; white-space: pre-wrap; word-break: break-word;
            font: inherit; display: flex; flex-direction: column; justify-content: flex-end; }
   .mtext .r { color: #6f6a85; font-style: italic; } .mtext .c { color: #d6d6d6; }
-  #llm { color: #8b95a1; } #llm b { color: #e6e6e6; font-weight: 500; }
+  #llm { color: #8b95a1; } #llm b { color: #e6e6e6; font-weight: 500; font-variant-numeric: tabular-nums; }
+  #llm .tps { display: inline-block; min-width: 5ch; text-align: right; }
   #empty { margin: auto; color: #666; font-size: 13px; }
 </style>
 </head>
@@ -145,9 +146,9 @@ function showModel(t, m) {
 
 function onModel(llm, model) {
   if (llm) {
-    document.getElementById("llm").innerHTML = `LLM <b>${llm.in_flight}</b> in flight` +
-      (llm.thinking ? ` (${llm.thinking} thinking)` : "") + (llm.waiting ? ` (${llm.waiting} waiting)` : "") +
-      ` · <b>${llm.tok_s}</b> tok/s`;
+    // tok/s first, in a fixed-width right-aligned box: the rest of the line keeps its place as the number changes
+    document.getElementById("llm").innerHTML = `<b class="tps">${Math.round(llm.tok_s)}</b> tok/s - LLM <b>${llm.in_flight}</b> in flight` +
+      (llm.thinking ? ` (${llm.thinking} thinking)` : "") + (llm.waiting ? ` (${llm.waiting} waiting)` : "");
   }
   for (const [task, m] of Object.entries(model || {})) {
     const prev = lastModel[task];
