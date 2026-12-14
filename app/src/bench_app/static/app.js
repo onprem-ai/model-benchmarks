@@ -431,7 +431,7 @@ function showThroughput() {
     const series = (vs, yf, color) => {
       const off = n - vs.length;
       g.fillStyle = color; g.globalAlpha = 0.75;
-      vs.forEach((v, i) => { g.beginPath(); g.arc(x(off + i), yf(v), 1.6, 0, 2 * Math.PI); g.fill(); });
+      vs.forEach((v, i) => { if (v < 0.5) return; g.beginPath(); g.arc(x(off + i), yf(v), 1.6, 0, 2 * Math.PI); g.fill(); });  // no dot for 0
       g.globalAlpha = 0.5; g.beginPath();
       avg(vs).forEach((v, i) => (i ? g.lineTo : g.moveTo).call(g, x(off + i), yf(v)));
       g.strokeStyle = color; g.lineWidth = 2.5; g.stroke(); g.globalAlpha = 1;
