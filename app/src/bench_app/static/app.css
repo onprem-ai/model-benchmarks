@@ -14,6 +14,8 @@ nav { display: flex; gap: 4px; }
 nav a { color: var(--muted); padding: 6px 10px; border-radius: 6px; }
 nav a.active, nav a:hover { color: var(--text); background: var(--panel2); text-decoration: none; }
 .tp-stage { position: relative; margin: 8px 0 18px; }
+.tp-cross { position: absolute; top: 1px; bottom: 20px; width: 1px; background: rgba(230,230,230,.35); pointer-events: none; display: none; z-index: 3; }
+#tp-tip { z-index: 4; }
 .tp-hero { position: absolute; top: 18px; left: 64px; right: 24px; display: flex; align-items: flex-end; gap: 48px;
   flex-wrap: wrap; pointer-events: none; text-shadow: 0 0 12px var(--panel), 0 0 4px var(--panel); }
 .tp-big { font: 700 clamp(56px, 8.5vw, 140px)/0.9 var(--mono); letter-spacing: -0.04em; color: var(--text);

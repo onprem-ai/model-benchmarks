@@ -160,6 +160,7 @@ function showThroughput() {
   setNav("throughput");
   view.innerHTML = `<h1>Throughput</h1>
     <div class="tp-stage"><canvas class="tp-chart" id="tp-chart"></canvas>
+    <div class="tp-cross" id="tp-cross"></div><div class="tl-tip" id="tp-tip"></div>
     <div class="tp-hero"><div><div class="tp-big idle" id="tp-now">0</div><div class="tp-unit">generated tokens / second now</div></div>
       <div><div class="tp-big pf idle" id="tp-pf">0</div><div class="tp-unit">prefill tokens / second (10 s)</div></div>
       <div class="tp-side">
@@ -202,7 +203,7 @@ function showThroughput() {
   const el = (id) => document.getElementById(id);
   const PREFILL_COLOR = "#f5b74e";  // as prefill in the agents' timeline
   const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
-  let prefill = [];
+  let prefill = [], chartLayout = null;
   let history = [], shown = 0, target = 0, raf = null, timeline = [], tlLayout = null, calls = [];
   // Per request: decode speed bands (tok/s) and TTFT bands (s); sources in the note under the charts
   const SPEED_BANDS = [[0, 5, "#ff6b6b", "slower than reading"], [5, 10, "#ff9f43", "reading pace"],
@@ -438,8 +439,28 @@ function showThroughput() {
     const pf = prefill.slice(-n);
     if (pf.some((v) => v > 0)) series(pf, py, PREFILL_COLOR);
     const pts = history.slice(-n);
+    chartLayout = { x0: pad, x1: w - 8, n, gen: pts, genAvg: avg(pts), pf, pfAvg: avg(pf) };  // for the tooltip
     if (pts.length) series(pts, y, css.getPropertyValue("--accent").trim());
   };
+  el("tp-chart").addEventListener("mousemove", (event) => {  // the second under the mouse
+    const tip = el("tp-tip"), cross = el("tp-cross"), L = chartLayout;
+    const box = event.target.getBoundingClientRect(), mx = event.clientX - box.left;
+    const i = L ? Math.round(((mx - L.x0) / (L.x1 - L.x0)) * (L.n - 1)) : -1;
+    if (!L || i < 0 || i >= L.n) { tip.style.display = cross.style.display = "none"; return; }
+    const at = (vs, j) => { const k = j - (L.n - vs.length); return k >= 0 && k < vs.length ? vs[k] : null; };
+    const g = at(L.gen, i), ga = at(L.genAvg, i), p = at(L.pf, i), pa = at(L.pfAvg, i);
+    if (g == null && p == null) { tip.style.display = cross.style.display = "none"; return; }
+    const ago = L.n - 1 - i, when = ago >= 60 ? `${Math.floor(ago / 60)} min ${ago % 60} s ago` : `${ago} s ago`;
+    tip.innerHTML = `<div class="muted">${when}</div>` +
+      (g != null ? `<div style="color:var(--accent)">generated ${fmt(g)} tok/s · 30 s avg ${fmt(ga)}</div>` : "") +
+      (p != null ? `<div style="color:${PREFILL_COLOR}">prefill ${fmt(p)} tok/s · 30 s avg ${fmt(pa)}</div>` : "");
+    const cx = L.x0 + (i / (L.n - 1)) * (L.x1 - L.x0);
+    cross.style.display = "block"; cross.style.left = `${cx}px`;
+    tip.style.display = "block";
+    const left = cx + 14 + tip.offsetWidth > box.width ? cx - 14 - tip.offsetWidth : cx + 14;
+    tip.style.left = `${left}px`; tip.style.top = `${Math.max(8, event.clientY - box.top - tip.offsetHeight - 10)}px`;
+  });
+  el("tp-chart").addEventListener("mouseleave", () => { el("tp-tip").style.display = el("tp-cross").style.display = "none"; });
   const runs = (list) => {
     if (!list.length) { el("tp-runs").innerHTML = '<p class="muted" style="padding:12px">No model calls right now.</p>'; return; }
     const top = Math.max(1, ...list.map((r) => r.tok_s));
