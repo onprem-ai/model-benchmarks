@@ -204,7 +204,7 @@ function showThroughput() {
   const PREFILL_COLOR = "#f5b74e";  // as prefill in the agents' timeline
   const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
   let prefill = [], chartLayout = null;
-  let history = [], shown = 0, target = 0, raf = null, timeline = [], tlLayout = null, calls = [];
+  let history = [], raf = null, timeline = [], tlLayout = null, calls = [];
   // Per request: decode speed bands (tok/s) and TTFT bands (s); sources in the note under the charts
   const SPEED_BANDS = [[0, 5, "#ff6b6b", "slower than reading"], [5, 10, "#ff9f43", "reading pace"],
     [10, 20, "#f5d04e", "comfortable to read"], [20, 40, "#9be37a", "faster than reading"], [40, Infinity, "#3ecf8e", "interactive target"]];
@@ -236,7 +236,7 @@ function showThroughput() {
     const ang = (v) => Math.PI + Math.PI * (reversed ? 1 - logPos(v, lo, hi) : logPos(v, lo, hi));
     const arc = (a, b) => { const x = ang(a), y = ang(b); g.beginPath(); g.arc(cx, cy, r, Math.min(x, y), Math.max(x, y, Math.min(x, y) + 0.02)); };
     for (const [a, b, col] of bands) { arc(Math.max(a, lo), Math.min(b, hi)); g.strokeStyle = col; g.globalAlpha = 0.35; g.lineWidth = 14; g.stroke(); }
-    g.globalAlpha = 1; g.fillStyle = "#8b95a1"; g.textAlign = "center";
+    g.globalAlpha = 1; g.fillStyle = "#8f8f8f"; g.textAlign = "center";
     for (const v of ticks) { const a = ang(v); g.fillText(String(v), cx + Math.cos(a) * (r + 16), cy + Math.sin(a) * (r + 16) + 4); }
     g.textAlign = "left";
     if (stats) {  // the spread of the last minute, then the median as the needle
@@ -268,7 +268,7 @@ function showThroughput() {
       g.globalAlpha = 0.9; g.fillRect(w - R + 6, top + 1, 3, bot - top - 2);
       g.fillStyle = col; if (bot - top > 11) g.fillText(label, w - R + 14, (top + bot) / 2 + 4);
     }
-    g.globalAlpha = 1; g.fillStyle = "#8b95a1";
+    g.globalAlpha = 1; g.fillStyle = "#8f8f8f";
     for (const v of ticks) if (v >= lo && v <= hi) g.fillText(`${v}${unit}`, 0, y(v) + 4);
     for (let m = 5; m >= 0; m--) g.fillText(m ? `-${m} min` : "now", Math.max(L, x(m * 60) - (m ? 18 : 24)), h - 3);
     for (const c of calls) {
@@ -286,7 +286,7 @@ function showThroughput() {
       g.beginPath(); pts.forEach(([px, py], i) => (i ? g.lineTo(px, py) : g.moveTo(px, py)));
       g.strokeStyle = "rgba(230,230,230,.85)"; g.lineWidth = 2; g.stroke();
     }
-    if (!calls.length) { g.fillStyle = "#8b95a1"; g.fillText("No finished model calls in the last 5 minutes.", L + 8, T + 16); }
+    if (!calls.length) { g.fillStyle = "#8f8f8f"; g.fillText("No finished model calls in the last 5 minutes.", L + 8, T + 16); }
   };
   const drawPerRequest = () => {
     const recent = calls.filter((c) => c[0] < 60);  // the last minute, as the MCP per_request
@@ -395,12 +395,24 @@ function showThroughput() {
     tip.style.left = `${Math.min(x + 16, box.width - tip.offsetWidth)}px`; tip.style.top = `${y + 18}px`;
   });
   el("tp-tl").addEventListener("mouseleave", () => (el("tp-tl-tip").style.display = "none"));
-  const ease = () => {  // the big number glides to the latest value instead of jumping
-    shown += (target - shown) * 0.25;
-    if (Math.abs(target - shown) < 0.5) shown = target;
-    el("tp-now").textContent = String(Math.round(shown));  // large: no thousands separator
-    el("tp-now").classList.toggle("idle", target === 0);
-    raf = shown === target ? null : requestAnimationFrame(ease);
+  // The big numbers move like a rev counter: each glides towards its (already averaged) value with a time
+  // constant of about a second instead of jumping with every message.
+  const GLIDE_SEC = 0.9;
+  const dials = { "tp-now": { shown: 0, target: 0 }, "tp-pf": { shown: 0, target: 0 } };
+  let lastFrame = null;
+  const ease = (ts) => {
+    const dt = lastFrame == null ? 0.016 : Math.min(0.1, (ts - lastFrame) / 1000);
+    lastFrame = ts;
+    let moving = false;
+    for (const [id, dial] of Object.entries(dials)) {
+      dial.shown += (dial.target - dial.shown) * (1 - Math.exp(-dt / GLIDE_SEC));
+      if (Math.abs(dial.target - dial.shown) < 0.5) dial.shown = dial.target; else moving = true;
+      const node = el(id);
+      if (!node) { raf = null; return; }
+      node.textContent = String(Math.round(dial.shown));  // large: no thousands separator
+      node.classList.toggle("idle", dial.target === 0 && dial.shown < 0.5);
+    }
+    if (moving) raf = requestAnimationFrame(ease); else { raf = null; lastFrame = null; }
   };
   const draw = () => {
     const c = el("tp-chart");
@@ -440,7 +452,7 @@ function showThroughput() {
     if (pf.some((v) => v > 0)) series(pf, py, PREFILL_COLOR);
     const pts = history.slice(-n);
     chartLayout = { x0: pad, x1: w - 8, n, gen: pts, genAvg: avg(pts), pf, pfAvg: avg(pf) };  // for the tooltip
-    if (pts.length) series(pts, y, css.getPropertyValue("--accent").trim());
+    if (pts.length) series(pts, y, css.getPropertyValue("--text").trim());  // white, as the large number
   };
   el("tp-chart").addEventListener("mousemove", (event) => {  // the second under the mouse
     const tip = el("tp-tip"), cross = el("tp-cross"), L = chartLayout;
@@ -452,7 +464,7 @@ function showThroughput() {
     if (g == null && p == null) { tip.style.display = cross.style.display = "none"; return; }
     const ago = L.n - 1 - i, when = ago >= 60 ? `${Math.floor(ago / 60)} min ${ago % 60} s ago` : `${ago} s ago`;
     tip.innerHTML = `<div class="muted">${when}</div>` +
-      (g != null ? `<div style="color:var(--accent)">generated ${fmt(g)} tok/s · 30 s avg ${fmt(ga)}</div>` : "") +
+      (g != null ? `<div style="color:var(--text)">generated ${fmt(g)} tok/s · 30 s avg ${fmt(ga)}</div>` : "") +
       (p != null ? `<div style="color:${PREFILL_COLOR}">prefill ${fmt(p)} tok/s · 30 s avg ${fmt(pa)}</div>` : "");
     const cx = L.x0 + (i / (L.n - 1)) * (L.x1 - L.x0);
     cross.style.display = "block"; cross.style.left = `${cx}px`;
@@ -477,9 +489,8 @@ function showThroughput() {
       const m = JSON.parse(event.data);
       if (m.history) history = m.history;
       if (m.second !== undefined) { history.push(m.second); if (history.length > 600) history.shift(); }
-      target = m.tok_s;
-      el("tp-pf").textContent = String(Math.round(m.prefill_tok_s || 0));
-      el("tp-pf").classList.toggle("idle", !m.prefill_tok_s);
+      dials["tp-now"].target = m.tok_s;            // the last 3 s
+      dials["tp-pf"].target = m.prefill_tok_s || 0;  // the last 10 s
       if (m.prefill_history) prefill = m.prefill_history;
       if (!raf) raf = requestAnimationFrame(ease);
       el("tp-10s").textContent = fmt(m.tok_s_10s);

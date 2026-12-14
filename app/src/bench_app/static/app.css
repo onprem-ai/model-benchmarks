@@ -1,5 +1,5 @@
 :root {
-  --bg: #0b0d10; --panel: #12161b; --panel2: #171c22; --line: #232a32; --text: #e6e9ed; --muted: #8b95a1;
+  --bg: #0e0e0e; --panel: #161616; --panel2: #1d1d1d; --line: #2b2b2b; --text: #e8e8e8; --muted: #8f8f8f;
   --accent: #5aa9ff; --good: #3ecf8e; --warn: #f5b74e; --bad: #ff6b6b; --run: #b38cff;
   --mono: "SF Mono", "Cascadia Code", "Fira Code", Consolas, monospace;
 }
