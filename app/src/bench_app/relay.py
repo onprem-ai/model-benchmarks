@@ -109,6 +109,68 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+class Timeline:
+    """Per agent (run, task) and second: what its model calls do, for the last ten minutes. The phase of a second
+    comes from the call's own times (prefill: sent until the first token; thinking: until the first answer token;
+    writing: until the end), the intensity from the tokens that arrived in it (estimated from the text)."""
+
+    def __init__(self):
+        self.calls: dict[tuple[str, str | None], deque] = {}
+        self.tokens: deque[tuple[int, dict[tuple[str, str | None], float]]] = deque()
+
+    def add_call(self, call: "Call") -> None:
+        self.calls.setdefault((call.run_id, call.task), deque()).append(call)
+
+    def add_tokens(self, call: "Call", n: float, now: float) -> None:
+        sec = int(now)
+        if not self.tokens or self.tokens[-1][0] != sec:
+            self.tokens.append((sec, {}))
+            while self.tokens and self.tokens[0][0] < sec - HISTORY_SEC:
+                self.tokens.popleft()
+        per = self.tokens[-1][1]
+        key = (call.run_id, call.task)
+        per[key] = per.get(key, 0.0) + n
+
+    def rows(self, seconds: int, now: float | None = None) -> list[dict]:
+        """One row per agent with a call in the last `seconds`: phases (one character per second, oldest first:
+        '.' no call, 'p' prefill, 't' thinking, 'w' writing) and output tokens per second; the last second is
+        the one filling now."""
+        now = time.monotonic() if now is None else now
+        end = int(now) + 1
+        start = end - seconds
+        tokens: dict[tuple, list[int]] = {}
+        for sec, per in reversed(self.tokens):
+            if sec < start:
+                break
+            if sec < end:
+                for key, n in per.items():
+                    tokens.setdefault(key, [0] * seconds)[sec - start] += round(n)
+        out = []
+        for key, calls in list(self.calls.items()):
+            while calls and calls[0].ended is not None and calls[0].ended < now - HISTORY_SEC:
+                calls.popleft()
+            if not calls:
+                del self.calls[key]
+                continue
+            phases = ["."] * seconds
+            for c in calls:
+                stop = c.ended if c.ended is not None else now
+                if stop < start:
+                    continue
+                marks = (("p", c.started, c.first_token or stop), ("t", c.first_token, c.first_content or stop),
+                         ("w", c.first_content, stop))
+                for mark, a, b in marks:
+                    if a is None or b is None or b <= a:
+                        continue
+                    for sec in range(max(int(a), start), min(int(b), end - 1) + 1):
+                        phases[sec - start] = mark
+            if any(p != "." for p in phases):
+                out.append({"run_id": key[0], "task": key[1], "phases": "".join(phases),
+                            "tokens": tokens.get(key, [0] * seconds)})
+        out.sort(key=lambda r: (r["run_id"], r["task"] or ""))
+        return out
+
+
 @dataclass
 class Call:
     call_id: str
@@ -188,6 +250,7 @@ class Relay:
         self.inflight: dict[str, Call] = {}
         self.last: dict[tuple[str, str], Call] = {}           # (run, task) -> latest call
         self.meter = Meter()                                   # output tokens of all runs, for throughput
+        self.timeline = Timeline()                             # per agent and second: phase and tokens
         self.tokens_per_char: dict[str, float] = {}           # run -> learnt from its finished calls' usage
 
     async def aclose(self) -> None:
@@ -272,6 +335,7 @@ class Relay:
         call = Call(call_id=secrets.token_hex(8), run_id=run_id, task=self._task(target, request, body),
                     started=time.monotonic(), started_at=_now())
         self.inflight[call.call_id] = call
+        self.timeline.add_call(call)
         if call.task:
             self.last[(run_id, call.task)] = call
         try:
@@ -326,6 +390,7 @@ class Relay:
                 est = max(chars, 1) * self.tokens_per_char.get(call.run_id, TOKENS_PER_CHAR)
                 call.metered += est
                 self.meter.add(call.run_id, est, now)
+                self.timeline.add_tokens(call, est, now)
             if reasoning:
                 call.reasoning = (call.reasoning + reasoning)[-TAIL_CHARS:]
                 call.reasoning_total += len(reasoning)
@@ -444,7 +509,7 @@ class Relay:
     def throughput(self, run_id: str) -> float:
         return self.meter.rate(THROUGHPUT_WINDOW, run_id)
 
-    def overall(self, history_seconds: int = 0) -> dict:
+    def overall(self, history_seconds: int = 0, timeline_seconds: int = 0) -> dict:
         """All runs: tokens per second now (3 s) and smoothed (10 s), calls in flight, per run, and a history."""
         now = time.monotonic()
         inflight = list(self.inflight.values())
@@ -460,7 +525,8 @@ class Relay:
                 "waiting": sum(c.phase == "waiting" for c in inflight),
                 "runs": {r: {"tok_s": v, "in_flight": sum(c.run_id == r for c in inflight)}
                          for r, v in per_run.items()},
-                "history": hist[-history_seconds:] if history_seconds else []}
+                "history": hist[-history_seconds:] if history_seconds else [],
+                "timeline": self.timeline.rows(timeline_seconds, now) if timeline_seconds else []}
 
     def live(self, run_id: str) -> dict:
         """Calls in flight, output tokens per second over the last seconds, and the latest call per task."""

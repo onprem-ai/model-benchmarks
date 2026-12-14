@@ -170,10 +170,82 @@ function showThroughput() {
       </div></div>
     <canvas class="tp-chart" id="tp-chart"></canvas>
     <h2>Runs</h2><div class="panel" id="tp-runs"><p class="muted" style="padding:12px">No model calls right now.</p></div>
+    <h2>Agents: where the tokens go</h2>
+    <div class="panel tl-wrap"><canvas id="tp-tl" height="60"></canvas><div class="tl-tip" id="tp-tl-tip"></div></div>
+    <div class="tl-legend"><span><i style="background:#f5b74e"></i>prefill (sent, no token yet: TTFT)</span>
+      <span><i style="background:#b38cff"></i>thinking</span><span><i style="background:#5aa9ff"></i>writing (answer, tool calls)</span>
+      <span>brighter: more tokens in that second</span><span>blank: no model call (the agent runs commands or waits)</span></div>
     <p class="muted" id="tp-state" style="font-size:12px"></p>`;
   const el = (id) => document.getElementById(id);
   const fmt = (n) => Math.round(n).toLocaleString("en-US").replace(/,/g, "\u2009");
-  let history = [], shown = 0, target = 0, raf = null;
+  let history = [], shown = 0, target = 0, raf = null, timeline = [], tlLayout = null;
+  const TL = { p: [245, 183, 78], t: [179, 140, 255], w: [90, 169, 255] }, ROW = 13, HEAD = 18, LABEL = 190, AXIS = 18;
+  const drawTimeline = () => {  // one row per agent, one column per second; groups per run
+    const c = el("tp-tl");
+    if (!c) return;
+    const groups = [];
+    for (const r of timeline) {
+      const g = groups[groups.length - 1];
+      if (g && g.run_id === r.run_id) g.rows.push(r); else groups.push({ run_id: r.run_id, label: `${r.model ?? ""} · ${r.benchmark ?? ""}`, rows: [r] });
+    }
+    const n = timeline.length ? timeline[0].phases.length : 300;
+    const h = Math.max(60, groups.length * HEAD + timeline.length * ROW + AXIS + 4);
+    const dpr = window.devicePixelRatio || 1, w = c.clientWidth;
+    c.style.height = `${h}px`; c.width = w * dpr; c.height = h * dpr;
+    const g = c.getContext("2d");
+    g.scale(dpr, dpr);
+    const css = getComputedStyle(document.documentElement);
+    g.font = "11px " + css.getPropertyValue("--mono");
+    if (!timeline.length) {
+      g.fillStyle = css.getPropertyValue("--muted"); g.fillText("No model calls in the last 5 minutes.", 0, 24);
+      tlLayout = null; return;
+    }
+    const cw = (w - LABEL) / n;
+    const nonzero = timeline.flatMap((r) => r.tokens.filter((v) => v > 0)).sort((a, b) => a - b);
+    const cap = Math.max(10, nonzero.length ? nonzero[Math.floor(nonzero.length * 0.95)] : 10);
+    const rowsAt = [];
+    let y = 0;
+    for (const grp of groups) {
+      g.fillStyle = css.getPropertyValue("--text"); g.fillText(grp.label, 0, y + 13);
+      y += HEAD;
+      for (const r of grp.rows) {
+        g.fillStyle = css.getPropertyValue("--muted");
+        g.fillText((r.task ?? "(not attributed)").slice(0, 24), 8, y + ROW - 3);
+        g.fillStyle = css.getPropertyValue("--panel2"); g.fillRect(LABEL, y + 1, w - LABEL, ROW - 2);
+        for (let i = 0; i < n; i++) {
+          const ph = r.phases[i];
+          if (ph === ".") continue;
+          const [cr, cg, cb] = TL[ph];
+          const a = ph === "p" ? 0.85 : 0.22 + 0.78 * Math.min(1, r.tokens[i] / cap);
+          g.fillStyle = `rgba(${cr},${cg},${cb},${a})`;
+          g.fillRect(LABEL + i * cw, y + 1, Math.ceil(cw), ROW - 2);
+        }
+        rowsAt.push({ y, r });
+        y += ROW;
+      }
+    }
+    g.fillStyle = css.getPropertyValue("--muted");
+    for (let m = 5; m >= 0; m--) {
+      const x = LABEL + (n - 1 - m * 60) * cw;
+      g.fillRect(x, y + 2, 1, 4);
+      g.fillText(m ? `-${m} min` : "now", Math.min(x - 12, w - 26), y + 16);
+    }
+    tlLayout = { rowsAt, cw, n, cap };
+  };
+  el("tp-tl").addEventListener("mousemove", (event) => {
+    const tip = el("tp-tl-tip");
+    if (!tlLayout) { tip.style.display = "none"; return; }
+    const box = event.target.getBoundingClientRect(), x = event.clientX - box.left, y = event.clientY - box.top;
+    const row = tlLayout.rowsAt.find((o) => y >= o.y && y < o.y + ROW);
+    const i = Math.floor((x - LABEL) / tlLayout.cw);
+    if (!row || i < 0 || i >= tlLayout.n) { tip.style.display = "none"; return; }
+    const ph = { ".": "no model call", p: "prefill", t: "thinking", w: "writing" }[row.r.phases[i]];
+    tip.textContent = `${row.r.task ?? "(not attributed)"} · ${tlLayout.n - 1 - i} s ago · ${ph}` +
+      (row.r.tokens[i] ? ` · ${row.r.tokens[i]} tok` : "");
+    tip.style.display = "block";
+    tip.style.left = `${Math.min(x + 16, box.width - tip.offsetWidth)}px`; tip.style.top = `${y + 18}px`;
+  });
+  el("tp-tl").addEventListener("mouseleave", () => (el("tp-tl-tip").style.display = "none"));
   const ease = () => {  // the big number glides to the latest value instead of jumping
     shown += (target - shown) * 0.25;
     if (Math.abs(target - shown) < 0.5) shown = target;
@@ -235,6 +307,7 @@ function showThroughput() {
       el("tp-flight").textContent = m.in_flight;
       el("tp-phases").textContent = `calls in flight: ${m.waiting} waiting, ${m.thinking} thinking, ${m.writing} writing`;
       if (m.history || m.second !== undefined) { draw(); runs(m.runs); }
+      if (m.timeline) { timeline = m.timeline; drawTimeline(); }
     };
     ws.onclose = () => {  // the app restarted or the network dropped: try again
       if (throughputSocket !== ws) return;
@@ -243,7 +316,7 @@ function showThroughput() {
     };
   };
   connect();
-  window.addEventListener("resize", draw);
+  window.addEventListener("resize", () => { draw(); drawTimeline(); });
 }
 
 // ------------------------------------------------------------------ runs

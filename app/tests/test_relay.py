@@ -4,7 +4,21 @@ import json
 import httpx
 import respx
 
-from bench_app.relay import Meter
+from bench_app.relay import Call, Meter, Timeline
+
+
+def test_timeline_shows_per_second_what_an_agents_calls_do():
+    tl = Timeline()
+    call = Call(call_id="c", run_id="run-a", task="t1", started=990.2, started_at="", first_token=992.4,
+                first_content=995.1, ended=997.8)
+    tl.add_call(call)
+    tl.add_tokens(call, 3.2, 993.5)
+    tl.add_tokens(call, 4.9, 996.1)
+    [row] = tl.rows(15, now=1000.5)  # seconds 986 .. 1000
+    assert row["run_id"] == "run-a" and row["task"] == "t1"
+    assert row["phases"] == "....pptttwww..."  # prefill 990-991, thinking 992-994, writing 995-997
+    assert row["tokens"][993 - 986] == 3 and row["tokens"][996 - 986] == 5 and sum(row["tokens"]) == 8
+    assert tl.rows(15, now=2000.0) == []  # long gone
 from bench_app.service import TaskRow
 from bench_app.store import run_outcome
 from test_api import HARBOR, JOB, call, client, job, mock_harbor, setup_model, work  # noqa: F401 (fixtures)

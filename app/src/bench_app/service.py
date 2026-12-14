@@ -169,6 +169,16 @@ class RunThroughput(BaseModel):
     in_flight: int
 
 
+class TimelineRow(BaseModel):
+    run_id: str
+    model: str | None
+    benchmark: str | None
+    task: str | None = Field(description="none: calls not matched to a task")
+    phases: str = Field(description="one character per second, oldest first: '.' no model call (the agent works or "
+                                    "waits), 'p' prefill (sent, no token yet), 't' thinking, 'w' writing the answer")
+    tokens: list[int] = Field(description="output tokens per second (estimated while streaming)")
+
+
 class Throughput(BaseModel):
     tok_s: float = Field(description="output tokens per second of all runs together, over the last 3 s")
     tok_s_10s: float = Field(description="the same over the last 10 s (steadier)")
@@ -180,6 +190,7 @@ class Throughput(BaseModel):
     waiting: int = Field(description="calls in flight without a first token yet (queued or in prefill)")
     runs: list[RunThroughput] = Field(description="runs with tokens in the last 10 s or calls in flight, busiest first")
     history: list[float] = Field(description="tokens per second, one value per second, oldest first (history_seconds)")
+    timeline: list[TimelineRow] = Field(default_factory=list, description="per agent and second (timeline_seconds)")
     changed: bool | None = Field(default=None, description="with wait_seconds: whether tokens started or stopped flowing")
 
 
@@ -827,12 +838,13 @@ class Bench:
                     cached_tokens=sum(r["cached_tokens"] or 0 for r in rows),
                     length_stops=sum(1 for r in rows if r["finish_reason"] == "length"))
 
-    async def throughput(self, history_seconds: int = 0, wait_seconds: float = 0) -> Throughput:
+    async def throughput(self, history_seconds: int = 0, wait_seconds: float = 0,
+                         timeline_seconds: int = 0) -> Throughput:
         """Output tokens per second of all runs now, from the relay. wait_seconds: return as soon as tokens start
         or stop flowing (or the wait ends)."""
         empty = {"tok_s": 0.0, "tok_s_10s": 0.0, "peak_tok_s": 0, "tokens_last_min": 0, "in_flight": 0,
-                 "thinking": 0, "writing": 0, "waiting": 0, "runs": {}, "history": []}
-        get = (lambda: self.relay.overall(history_seconds)) if self.relay else (lambda: empty)
+                 "thinking": 0, "writing": 0, "waiting": 0, "runs": {}, "history": [], "timeline": []}
+        get = (lambda: self.relay.overall(history_seconds, timeline_seconds)) if self.relay else (lambda: empty)
         now = get()
         changed = None
         if wait_seconds > 0:
@@ -852,7 +864,15 @@ class Bench:
             runs.append(RunThroughput(run_id=run_id, model=model.name if model else None,
                                       benchmark=run.benchmark_key if run else None, **r))
         runs.sort(key=lambda r: (-r.tok_s, -r.in_flight))
-        return Throughput(**{**now, "runs": runs}, changed=changed)
+        labels: dict[str, tuple[str | None, str | None]] = {}
+        timeline = []
+        for row in now["timeline"]:
+            if row["run_id"] not in labels:
+                run = await self.store.run(row["run_id"])
+                model = await self.store.model(run.model_id) if run else None
+                labels[row["run_id"]] = (model.name if model else None, run.benchmark_key if run else None)
+            timeline.append(TimelineRow(**row, model=labels[row["run_id"]][0], benchmark=labels[row["run_id"]][1]))
+        return Throughput(**{**now, "runs": runs, "timeline": timeline}, changed=changed)
 
     async def llm_stats(self, ref: str, by_task: bool = False, task: str | None = None) -> LlmStats:
         run = await self.run_ref(ref)

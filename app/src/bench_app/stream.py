@@ -187,20 +187,25 @@ async def live(ws: WebSocket, run_id: str):
 
 
 THROUGHPUT_TICK_SEC = 0.25
+TIMELINE_SEC = 300          # the throughput page's per-agent timeline: the last five minutes, sent once a second
 
 
 @router.websocket("/api/throughput/live")
 async def throughput_live(ws: WebSocket):
     """All runs' output tokens per second, four times a second. The first message carries ten minutes of history
-    (one value per second); later ones carry `second`, the value of the second that has just closed."""
+    (one value per second); later ones carry `second`, the value of the second that has just closed. Once a second
+    a message also carries `timeline`: per agent the last five minutes (see relay.Timeline)."""
     bench = ws.app.state.bench
     await ws.accept()
     last_second, failing = None, False
     try:
         while True:
             first = last_second is None
+            second = int(time.monotonic())
+            new_second = first or second != last_second  # the timeline and the history point: once a second
             try:
-                t = await bench.throughput(history_seconds=600 if first else 1)
+                t = await bench.throughput(history_seconds=600 if first else 1,
+                                           timeline_seconds=TIMELINE_SEC if new_second else 0)
             except Exception:  # one bad tick must not close the page's stream: log it once, try again
                 if not failing:
                     log.exception("throughput stream: a tick failed")
@@ -208,12 +213,13 @@ async def throughput_live(ws: WebSocket):
                 await asyncio.sleep(1)
                 continue
             failing = False
-            message = {"type": "throughput", **t.model_dump(exclude={"history", "changed"})}
-            second = int(time.monotonic())
-            if first:
-                message["history"] = t.history
-            elif second != last_second:
-                message["second"] = t.history[-1]
+            message = {"type": "throughput", **t.model_dump(exclude={"history", "changed", "timeline"})}
+            if new_second:
+                message["timeline"] = [r.model_dump() for r in t.timeline]
+                if first:
+                    message["history"] = t.history
+                else:
+                    message["second"] = t.history[-1]
             last_second = second
             await ws.send_text(json.dumps(message))
             await asyncio.sleep(THROUGHPUT_TICK_SEC)
