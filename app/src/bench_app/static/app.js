@@ -397,7 +397,7 @@ function showThroughput() {
   const ease = () => {  // the big number glides to the latest value instead of jumping
     shown += (target - shown) * 0.25;
     if (Math.abs(target - shown) < 0.5) shown = target;
-    el("tp-now").textContent = fmt(shown);
+    el("tp-now").textContent = String(Math.round(shown));  // large: no thousands separator
     el("tp-now").classList.toggle("idle", target === 0);
     raf = shown === target ? null : requestAnimationFrame(ease);
   };
@@ -457,7 +457,7 @@ function showThroughput() {
       if (m.history) history = m.history;
       if (m.second !== undefined) { history.push(m.second); if (history.length > 600) history.shift(); }
       target = m.tok_s;
-      el("tp-pf").textContent = fmt(m.prefill_tok_s || 0);
+      el("tp-pf").textContent = String(Math.round(m.prefill_tok_s || 0));
       el("tp-pf").classList.toggle("idle", !m.prefill_tok_s);
       if (m.prefill_history) prefill = m.prefill_history;
       if (!raf) raf = requestAnimationFrame(ease);
