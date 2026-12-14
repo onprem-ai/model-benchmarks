@@ -396,8 +396,8 @@ function showThroughput() {
   });
   el("tp-tl").addEventListener("mouseleave", () => (el("tp-tl-tip").style.display = "none"));
   // The big numbers behave like the peak marker of a level meter: a number rises to a new peak, rests there
-  // for HOLD_SEC, then drops to the current level; changes within BAND are ignored, so it stands still between.
-  const RISE_SEC = 0.1, FALL_SEC = 0.35, HOLD_SEC = 2, BAND = 0.05;  // up fast, down slower
+  // for HOLD_SEC, sagging about 1.5% a second, then drops to the current level (to zero at once); changes within BAND are ignored, so it stands still between.
+  const RISE_SEC = 0.1, FALL_SEC = 0.35, HOLD_SEC = 2, BAND = 0.05, SAG = 0.015;  // up fast, down slower
   const dials = { "tp-now": { shown: 0, target: 0, goal: 0, hold: 0 }, "tp-pf": { shown: 0, target: 0, goal: 0, hold: 0 } };
   let lastFrame = null;
   const ease = (ts) => {
@@ -406,10 +406,11 @@ function showThroughput() {
     let moving = false;
     for (const [id, dial] of Object.entries(dials)) {
       const band = Math.max(2, BAND * dial.goal);
+      if (dial.target === 0) { dial.goal = dial.shown = 0; dial.hold = 0; }  // nothing flows: zero at once
       if (dial.target > dial.goal + band) { dial.goal = dial.target; dial.hold = ts + HOLD_SEC * 1000; }  // a new peak
       else if (dial.target < dial.goal - band) {
         if (ts >= dial.hold) { dial.goal = dial.target; dial.hold = ts + HOLD_SEC * 1000; }  // rested: drop, rest again
-        else moving = true;  // still resting on the peak
+        else { dial.goal = Math.max(dial.target, dial.goal - Math.max(2, SAG * dial.goal) * dt); moving = true; }  // resting on the peak, sagging a little
       }
       dial.shown += (dial.goal - dial.shown) * (1 - Math.exp(-dt / (dial.goal > dial.shown ? RISE_SEC : FALL_SEC)));
       if (Math.abs(dial.goal - dial.shown) < 0.5) dial.shown = dial.goal; else moving = true;
