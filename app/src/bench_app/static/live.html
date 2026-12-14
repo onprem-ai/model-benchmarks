@@ -31,21 +31,12 @@
   .card-body { flex: 1 1 auto; height: 0; min-height: 0; position: relative; }
   .card-body .xterm { height: 100%; }
   .card-body .xterm-viewport { scrollbar-width: none; }
-  /* the agent's latest step: hidden while empty, then laid over the bottom of the terminal (which moves less) */
-  .card-foot { position: absolute; left: 0; right: 0; bottom: 0; z-index: 5; font-size: 10px; color: #a8b0ba; padding: 2px 6px;
-               background: rgba(17,17,17,.92); border-top: 1px solid #262626; max-height: 2.6em; overflow: hidden; pointer-events: none; }
-  .card-foot:empty { display: none; }
-  .card .nopane { color: #666; font-size: 11px; padding: 8px; }
-  /* what the model writes now (from the app's relay): reasoning dim, answer bright */
-  .model { flex: 0 0 45%; height: auto; min-height: 0; overflow: hidden; border-top: 1px solid #1c1c1c; display: flex; flex-direction: column; font-size: 10px; }
-  .single .model { flex-basis: 30%; font-size: 13px; }
-  .mstat { padding: 1px 6px; color: #8b95a1; white-space: nowrap; overflow: hidden; flex-shrink: 0; font-size: 11px; }  /* like .card-head */
+  .card .nopane { position: absolute; top: 0; left: 0; color: #666; font-size: 11px; padding: 8px; }
+  /* the model call's figures (from the app's relay): one line under the stream */
+  .mstat { padding: 1px 6px; color: #8b95a1; white-space: nowrap; overflow: hidden; flex-shrink: 0; font-size: 11px; border-top: 1px solid #1c1c1c; }  /* like .card-head */
   .mstat .ph { padding: 0 5px; border: 1px solid currentColor; margin-right: 6px; }
-  .ph.waiting { color: #f5b74e; } .ph.thinking { color: #b38cff; } .ph.writing { color: #3ecf8e; }
+  .ph.waiting { color: #f5b74e; } .ph.thinking { color: #b38cff; } .ph.writing { color: #6cb0ff; }
   .ph.done { color: #666; } .ph.error { color: #ff6b6b; }
-  .mtext { flex: 1 1 auto; min-height: 0; overflow: hidden; margin: 0; padding: 0 6px; white-space: pre-wrap; word-break: break-word;
-           font: inherit; display: flex; flex-direction: column; justify-content: flex-end; }
-  .mtext .r { color: #6f6a85; font-style: italic; } .mtext .c { color: #d6d6d6; }
   #llm { color: #8b95a1; } #llm b { color: #e6e6e6; font-weight: 500; font-variant-numeric: tabular-nums; }
   #llm .tps { display: inline-block; min-width: 5ch; text-align: right; }
   #empty { margin: auto; color: #666; font-size: 13px; }
@@ -72,7 +63,7 @@ const onlyTask = params.get("task");
 const COLUMNS = 80;
 const FONT = '"SF Mono", Menlo, "Cascadia Code", Consolas, "DejaVu Sans Mono", monospace';
 const grid = document.getElementById("grid");
-const tiles = new Map(); // trial -> {card, term, fit, head, foot, task}
+const tiles = new Map(); // trial -> {card, term, fit, head, task, mstat, mode}
 let cols = 0;
 let scale = parseFloat(localStorage.getItem("live-scale") || "1");
 
@@ -114,7 +105,6 @@ function layout() {
     if (!width) return; // hidden: fits on the next layout
     const size = fontFor(width);
     if (t.term.options.fontSize !== size) t.term.options.fontSize = size;
-    t.card.querySelector(".model").style.fontSize = `${size}px`;  // the model text in the terminal's size
     try { t.fit.fit(); } catch (e) { /* not rendered yet */ }
   }));
 }
@@ -125,8 +115,7 @@ function addTile(tile) {
   card.className = "card";
   card.title = onlyTask ? "" : "open this terminal alone in a new tab";
   card.innerHTML = `<div class="card-head"><span class="task">${esc(tile.task)}</span><span class="phase"></span></div>
-    <div class="card-body"><div class="card-foot"></div></div>
-    <div class="model"><div class="mstat"></div><pre class="mtext"><span class="r"></span><span class="c"></span></pre></div>`;
+    <div class="card-body"></div><div class="mstat"></div>`;
   grid.appendChild(card);
   const term = new Terminal({ fontSize: 11, fontFamily: FONT, convertEol: true, disableStdin: true, cursorBlink: false,
     scrollback: onlyTask ? 2000 : 0, theme:  // grid: only the last screen, no scroll history; one terminal: 2000 lines
@@ -139,27 +128,36 @@ function addTile(tile) {
     if (String(window.getSelection()) || term.hasSelection()) return; // selecting text is not a click
     window.open(`live.html?run=${encodeURIComponent(runId)}&task=${encodeURIComponent(tile.task)}`, "_blank");
   });
-  tiles.set(tile.trial, { card, term, fit, head: card.querySelector(".phase"), foot: card.querySelector(".card-foot"), task: tile.task,
-    mstat: card.querySelector(".mstat"), mr: card.querySelector(".mtext .r"), mc: card.querySelector(".mtext .c"), r: "", c: "" });
+  tiles.set(tile.trial, { card, term, fit, head: card.querySelector(".phase"), task: tile.task,
+    mstat: card.querySelector(".mstat"), mode: "" });
   if (lastModel[tile.task]) showModel(tiles.get(tile.trial), lastModel[tile.task]);
 }
 
-// The model's text per task: what came since the last message is appended; a new call starts over.
-const KEEP = onlyTask ? 12000 : 2500;
-const lastModel = {};  // task -> the latest model update (for tiles that appear later)
+// One stream per tile: what the model writes (from the app's relay) goes into the task's terminal as it comes,
+// thinking violet and italic, the answer blue, and the terminal's own output carries on below it. A new call,
+// a change from thinking to answer, and terminal output after model text each start on a new line.
+const INK = { r: "\x1b[0;3;38;2;150;125;215m", c: "\x1b[0;38;2;108;176;255m" };
+const lastModel = {};  // task -> the latest call's update with all its text (for tiles that appear later)
 const fmt = (v, unit) => (v === null || v === undefined ? "–" : `${v}${unit}`);
+function modelText(t, kind, text) {
+  if (!text) return;
+  if (t.mode !== kind) t.term.write("\r\n" + INK[kind]);
+  t.mode = kind;
+  t.term.write(text);
+}
+function endModelText(t) {  // before terminal output, and before the next call
+  if (t.mode) t.term.write("\x1b[0m\r\n");
+  t.mode = "";
+}
 function showModel(t, m) {
-  if (m.reset) { t.r = ""; t.c = ""; }
-  if (m.reasoning) t.r = (t.r + m.reasoning).slice(-KEEP);
-  if (m.content) t.c = (t.c + m.content).slice(-KEEP);
+  if (m.reset) endModelText(t);
+  modelText(t, "r", m.reasoning);
+  modelText(t, "c", m.content);
   const label = { waiting: "waiting", thinking: "thinking", writing: "writing", done: "done", error: "error" }[m.phase] || m.phase;
   t.mstat.innerHTML = `<span class="ph ${esc(m.phase)}">${label} ${m.elapsed_sec}s</span>` +
     `TTFT ${fmt(m.ttft_sec, " s")} · ${m.tokens} tok · ${fmt(m.tok_s, " tok/s")}` +
     (m.finish_reason === "length" ? " · <b style='color:#ff6b6b'>cut at the output limit</b>" : "") +
     (m.error ? ` · <span style="color:#ff6b6b">${esc(m.error.slice(0, 120))}</span>` : "");
-  // the answer when there is one, the reasoning before it (shortened once the answer comes)
-  t.mr.textContent = t.c ? t.r.slice(-Math.floor(KEEP / 5)) : t.r;
-  t.mc.textContent = t.c;
 }
 
 function onModel(llm, model) {
@@ -193,8 +191,10 @@ function onTick(message) {
   for (const u of message.updates) {
     const t = [...tiles.values()].find((x) => x.task === u.task);
     if (!t) continue;
-    if (u.pane) { if (u.reset) t.term.reset(); t.term.write(u.pane); }
-    if (u.trajectory) t.foot.textContent = `step ${u.trajectory.step}: ${u.trajectory.summary}`;
+    if (u.pane) {
+      if (u.reset) { t.term.reset(); t.mode = ""; } else endModelText(t);
+      t.term.write(u.pane);
+    }
   }
   document.getElementById("meta").textContent = onlyTask ? "" : `${tiles.size} running`;
   if (!tiles.size && !document.getElementById("empty")) {
