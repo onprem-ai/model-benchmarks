@@ -202,7 +202,8 @@ function showThroughput() {
   const canvas2d = (id) => {
     const c = el(id);
     if (!c) return null;
-    const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = Number(c.getAttribute("height"));
+    if (!c.dataset.h) c.dataset.h = c.getAttribute("height");  // the CSS height: c.height below becomes device pixels
+    const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = Number(c.dataset.h);
     c.style.height = `${h}px`; c.width = w * dpr; c.height = h * dpr;
     const g = c.getContext("2d");
     g.scale(dpr, dpr);
