@@ -373,10 +373,13 @@ async def test_dashboard_routes(client):
     assert next(b for b in bench if b["key"] == "oqa")["prepared"] is False
 
 
-async def test_cyber_benchmarks_say_how_to_prepare_them_and_refuse_an_open_network(client, work):
+async def test_cyber_benchmarks_say_how_to_prepare_them_and_refuse_an_open_network(client, work, tmp_path):
     bench = {b["key"]: b for b in (await client.get("/api/benchmarks")).json()}
     assert {k for k, b in bench.items() if b["suite"] == "cyber"} == {"cyb", "cgym", "exc"}
     assert bench["exc"]["prepared"] is False and "accuracy/cyber/scripts/prepare.sh" in bench["exc"]["problem"]
     make_tasks(work, "cyber/cybench40", ["t1", "t2"], toml="[environment]\nallow_internet = true\n")
+    listed = tmp_path / "repo" / "accuracy" / "cyber" / "tasks" / "cybench38.txt"  # the verified subset
+    listed.parent.mkdir(parents=True)
+    listed.write_text("t1\nt2\n")
     cyb = next(b for b in (await client.get("/api/benchmarks")).json() if b["key"] == "cyb")
     assert cyb["prepared"] is False and "network" in cyb["problem"]  # flags and write-ups are public

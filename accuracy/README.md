@@ -10,6 +10,7 @@ benchmark of a run writes one result file against the catalog specification's
 |---|---|---|
 | office | [`office/`](office/) | task sets prepared; the first runs are next |
 | coding | this directory (below) | runs |
+| cyber | [`cyber/`](cyber/) | task sets prepared and checked (reference solutions and empty agent); the first runs are next |
 
 The control plane shows, per suite, the newest result of each benchmark, from whichever run it came:
 each benchmark can run and write its file on its own.
