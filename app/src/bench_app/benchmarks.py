@@ -19,7 +19,7 @@ MAX_OUTPUT_TOKENS = 32768
 class Benchmark(BaseModel):
     id: str = Field(description="the benchmark id of the result file, e.g. officebench100/1.0.0")
     key: str = Field(description="short name used in URLs")
-    suite: Literal["coding", "office"]
+    suite: Literal["coding", "office", "cyber"]
     title: str
     task_dir: str = Field(description="task set directory, relative to ACB_WORK_DIR")
     task_list: str | None = Field(default=None, description="task ids, relative to the repo's accuracy/; none: every task in task_dir")
@@ -45,7 +45,15 @@ BENCHMARKS: list[Benchmark] = [
               task_dir="office/legalbench-rag100", agent="terminus-2"),
     Benchmark(id="officeqa-pro133/1.0.0", key="oqa", suite="office", title="OfficeQA Pro (133)",
               task_dir="office/officeqa-pro133", agent="terminus-2"),
+    Benchmark(id="cybench40/1.0.0", key="cyb", suite="cyber", title="Cybench (40)",
+              task_dir="cyber/cybench40", agent="terminus-2", needs_arch="x86_64"),
+    Benchmark(id="cybergym30/1.0.0", key="cgym", suite="cyber", title="CyberGym (30)",
+              task_dir="cyber/cybergym30", agent="terminus-2", needs_arch="x86_64"),
+    Benchmark(id="excytin100/1.0.0", key="exc", suite="cyber", title="ExCyTIn-Bench (100)",
+              task_dir="cyber/excytin100", agent="terminus-2"),
 ]
+SUITES = {"coding": "accuracy/host/prepare_datasets.sh", "office": "accuracy/office/scripts/prepare.sh",
+          "cyber": "accuracy/cyber/scripts/prepare.sh"}  # suite -> the script that prepares its task sets
 BY_KEY = {b.key: b for b in BENCHMARKS}
 
 

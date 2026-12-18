@@ -16,7 +16,7 @@ from pathlib import Path
 import httpx
 from pydantic import BaseModel, Field, computed_field
 
-from bench_app.benchmarks import (BENCHMARKS, BY_KEY, AgentKind, Benchmark, ModelSettings, TaskSetMissing, agent_networks,
+from bench_app.benchmarks import (BENCHMARKS, BY_KEY, SUITES, AgentKind, Benchmark, ModelSettings, TaskSetMissing, agent_networks,
                                   job_config, task_names)
 from bench_app.config import Settings
 from bench_app.harbor import Harbor, HarborError
@@ -535,16 +535,17 @@ class Bench:
         return out
 
     def _network_problem(self, b: Benchmark, networks: dict[str, int]) -> str | None:
-        """Office tasks have public answers (repositories, datasets): an agent with internet can look them up."""
+        """Office and cyber tasks have public answers (repositories, datasets, CTF write-ups): an agent with
+        internet can look them up."""
         open_ = sum(n for mode, n in networks.items() if mode != "no-network")
-        if b.suite != "office" or not open_:
+        if b.suite not in ("office", "cyber") or not open_:
             return None
         return (f"{b.title}: {open_} tasks give the agent network access ({networks}); the answers are public, so "
                 f"a run would not be valid. {self._prepare_hint(b)} again: it closes the agent's network.")
 
     @staticmethod
     def _prepare_hint(b: Benchmark) -> str:
-        script = "accuracy/office/scripts/prepare.sh" if b.suite == "office" else "accuracy/host/prepare_datasets.sh"
+        script = SUITES[b.suite]
         return f"Prepare it on the host with {script} (see accuracy/README.md)."
 
     # ------------------------------------------------ endpoints and models

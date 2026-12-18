@@ -60,25 +60,26 @@ function setNav(name) {
 async function showIndex() {
   setNav("index");
   const [rows, indexRuns] = await Promise.all([api("/api/index"), api("/api/index-runs")]);
-  const coding = benchmarks.filter((b) => b.suite === "coding");
-  const office = benchmarks.filter((b) => b.suite === "office");
+  const suites = [["coding", "Coding"], ["office", "Office"], ["cyber", "Cyber"]]
+    .map(([key, label]) => [benchmarks.filter((b) => b.suite === key), label]).filter(([list]) => list.length);
+  const ordered = suites.flatMap(([list]) => list);
   const head = (list, label) => `<th colspan="${list.length}" style="text-align:center">${label}</th>`;
   let html = `<h1>Accuracy index</h1>
-    <p class="sub">Every model against the seven index benchmarks. A cell shows the latest run: the share of all tasks solved (a task without a result counts as not solved).</p>`;
+    <p class="sub">Every model against the ${benchmarks.length} index benchmarks. A cell shows the latest run: the share of all tasks solved (a task without a result counts as not solved).</p>`;
   if (!rows.length) {
     html += `<div class="panel">No models yet. Add an endpoint and a model under <a href="#/setup">Endpoints and models</a>.</div>`;
     view.innerHTML = html;
     return;
   }
   html += `<div class="panel" style="overflow-x:auto"><table class="index"><thead>
-    <tr><th></th>${head(coding, "Coding")}${head(office, "Office")}<th></th></tr>
-    <tr><th>Model</th>${[...coding, ...office].map((b) => `<th class="bench">${esc(b.title)}<small>${esc(b.agent)}</small></th>`).join("")}<th>Complete</th></tr>
+    <tr><th></th>${suites.map(([list, label]) => head(list, label)).join("")}<th></th></tr>
+    <tr><th>Model</th>${ordered.map((b) => `<th class="bench">${esc(b.title)}<small>${esc(b.agent)}</small></th>`).join("")}<th>Complete</th></tr>
     </thead><tbody>`;
   let anyActive = false;
   for (const row of rows) {
     html += `<tr><td><b>${esc(row.model.name)}</b><div class="muted mono">${esc(row.model.served_model_name)}</div>
       <button class="small" data-index="${esc(row.model.model_id)}" data-name="${esc(row.model.name)}" title="every prepared benchmark, one after the other">Run whole index</button></td>`;
-    for (const b of [...coding, ...office]) {
+    for (const b of ordered) {
       const cell = row.cells.find((c) => c.benchmark_key === b.key);
       const run = cell && cell.run;
       if (!run) {

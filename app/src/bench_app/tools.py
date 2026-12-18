@@ -16,8 +16,8 @@ from bench_app.service import (Bench, BenchmarkInfo, EndpointAdded, FileContent,
 from bench_app.store import Endpoint, Model, Run
 
 INSTRUCTIONS = """\
-bench-app runs the seven benchmarks of the onprem.ai accuracy index (coding: tb, swep, aider; office: ssb, ob,
-lbr, oqa) against any OpenAI-compatible API, through harbor serve. One run = one benchmark for one model.
+bench-app runs the ten benchmarks of the onprem.ai accuracy index (coding: tb, swep, aider; office: ssb, ob,
+lbr, oqa; cyber: cyb, cgym, exc) against any OpenAI-compatible API, through harbor serve. One run = one benchmark for one model.
 
 Start with overview: harbor state, prepared benchmarks, endpoints, models, the index and the active runs.
 
@@ -54,7 +54,7 @@ def build_tools(bench: "callable") -> FastMCP:
 
     @mcp.tool()
     async def list_benchmarks() -> list[BenchmarkInfo]:
-        """The seven index benchmarks: key (what start_run takes), agent, task count, whether the task set is
+        """The ten index benchmarks: key (what start_run takes), agent, task count, whether the task set is
         prepared on this host and how to prepare it if not."""
         return bench().benchmarks()
 

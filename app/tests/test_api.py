@@ -371,3 +371,12 @@ async def test_dashboard_routes(client):
     bench = (await client.get("/api/benchmarks")).json()
     assert next(b for b in bench if b["key"] == "ob")["n_tasks"] == 3
     assert next(b for b in bench if b["key"] == "oqa")["prepared"] is False
+
+
+async def test_cyber_benchmarks_say_how_to_prepare_them_and_refuse_an_open_network(client, work):
+    bench = {b["key"]: b for b in (await client.get("/api/benchmarks")).json()}
+    assert {k for k, b in bench.items() if b["suite"] == "cyber"} == {"cyb", "cgym", "exc"}
+    assert bench["exc"]["prepared"] is False and "accuracy/cyber/scripts/prepare.sh" in bench["exc"]["problem"]
+    make_tasks(work, "cyber/cybench40", ["t1", "t2"], toml="[environment]\nallow_internet = true\n")
+    cyb = next(b for b in (await client.get("/api/benchmarks")).json() if b["key"] == "cyb")
+    assert cyb["prepared"] is False and "network" in cyb["problem"]  # flags and write-ups are public
