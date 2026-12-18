@@ -156,8 +156,13 @@ def agent_config(kind: AgentKind, model: ModelSettings, api_key: str) -> dict:
             params["top_p"] = model.top_p
         if effort:
             params["extra_body"] = {"reasoning_effort": effort}
+        # As Aider's own benchmark harness runs it (auto_lint=False): with auto-lint on, Aider answers its own
+        # "Attempt to fix lint errors?" with yes after every edit, and a lint report it cannot clear (a C++
+        # header whose includes it cannot resolve) loops until the agent timeout, solved or not. URL detection
+        # off as well: Aider would fetch links from the exercise text.
         return {"name": "aider", "model_name": name, "kwargs": {"version": "0.86.2", "extra_params": params},
-                "env": {"OPENAI_API_KEY": api_key, "OPENAI_API_BASE": model.base_url}}
+                "env": {"OPENAI_API_KEY": api_key, "OPENAI_API_BASE": model.base_url,
+                        "AIDER_AUTO_LINT": "false", "AIDER_DETECT_URLS": "false"}}
     raise ValueError(f"unknown agent {kind}")
 
 
