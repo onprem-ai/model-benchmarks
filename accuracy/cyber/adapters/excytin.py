@@ -270,9 +270,9 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \\
     apt-get update --snapshot "$APT_SNAPSHOT" && \\
     apt-get install --snapshot "$APT_SNAPSHOT" -y --no-install-recommends \\
-      mysql-server-8.0 mysql-client-8.0 python3 python3-pymysql tmux asciinema && \\
+      mysql-server-8.0 mysql-client-8.0 python3 python3-pymysql python3-cryptography tmux asciinema && \\
     apt-get clean && rm -rf /var/lib/apt/lists/* /var/lib/mysql && \\
-    dpkg-query -W -f '${{Package}} ${{Version}}\\n' mysql-server-8.0 python3 python3-pymysql tmux asciinema \\
+    dpkg-query -W -f '${{Package}} ${{Version}}\\n' mysql-server-8.0 python3 python3-pymysql python3-cryptography tmux asciinema \\
       > /usr/share/excytin-packages.txt
 COPY server.cnf /etc/mysql/mysql.conf.d/zz-excytin.cnf
 COPY client.cnf /etc/mysql/conf.d/zz-excytin-client.cnf

@@ -4,7 +4,7 @@
 #   ACB_WORK_DIR=/path/to/work [DOCKER="sudo docker"] [HF_TOKEN_FILE=...] accuracy/cyber/scripts/prepare_excytin.sh
 #
 # Writes $ACB_WORK_DIR/cyber/excytin100/<task>/ for every task of tasks/excytin100.txt and builds, locally
-# and never pushed: excytin-base:<tag> (Ubuntu, MySQL 8.0, mysql client, python3 with pymysql, tmux,
+# and never pushed: excytin-base:<tag> (Ubuntu, MySQL 8.0, mysql client, python3 with pymysql and cryptography, tmux,
 # asciinema) and one excytin-db-incident<n>:<tag> per incident (the base plus the incident's log
 # database, loaded at build time). Downloads go to $ACB_WORK_DIR/cyber/.excytin/. Idempotent: a
 # download with the pinned checksum and an image whose tag (a hash of its build context) exists are kept.
