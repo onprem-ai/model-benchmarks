@@ -283,3 +283,19 @@ async def test_a_benchmark_for_another_architecture_is_refused(client):
     client.app_bench._arch = "aarch64"
     err, text = await call(client, "start_run", model="model-a", benchmark="swep", limit=1)
     assert err and "x86_64 only" in text and "aarch64" in text
+
+
+@respx.mock
+async def test_the_request_id_names_run_task_and_call_only_for_endpoints_that_take_it(client):
+    run_id, token, _ = await start(client)
+    route = upstream()
+    body = {"model": "org/model-a", "messages": [{"role": "user", "content": "hi"}]}
+    headers = {"Authorization": f"Bearer {token}", "X-Session-ID": "1-1_0__AbC12__agent"}
+    r = await client.post(f"/relay/{run_id}/v1/chat/completions", json=body, headers=headers)
+    assert r.status_code == 200 and "rid" not in json.loads(route.calls[0].request.content)  # off by default
+    client.app_bench.settings.relay_rid_endpoints = ["gw"]
+    client.app_bench.relay.targets.clear()
+    r = await client.post(f"/relay/{run_id}/v1/chat/completions", json=body, headers=headers)
+    assert r.status_code == 200
+    run, task, call_id = json.loads(route.calls[1].request.content)["rid"].split(":")
+    assert (run, task) == (run_id, "1-1_0") and len(call_id) == 16

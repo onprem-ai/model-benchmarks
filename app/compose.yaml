@@ -65,6 +65,8 @@ services:
       # address with BENCH_BIND set to it, e.g. BENCH_BIND=172.17.0.1 BENCH_RELAY_URL_TASKS=http://172.17.0.1:8400).
       BENCH_RELAY_URL_HARBOR: http://app:8400
       BENCH_RELAY_URL_TASKS: ${BENCH_RELAY_URL_TASKS:-http://host.docker.internal:${BENCH_PORT:-8400}}
+      # Endpoints (by name, comma-separated) whose calls carry SGLang's rid = <run>:<task>:<call> (see README).
+      BENCH_RELAY_RID_ENDPOINTS: ${BENCH_RELAY_RID_ENDPOINTS:-}
     volumes:
       - *work
       - ..:/repo:ro

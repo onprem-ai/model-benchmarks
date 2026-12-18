@@ -294,6 +294,7 @@ class Target:
     base_url: str
     api_key: str
     token: str
+    send_rid: bool = False                                       # the endpoint takes SGLang's rid (settings)
     instructions: dict[str, str] = field(default_factory=dict)   # task -> normalized instruction
     by_conversation: dict[str, str | None] = field(default_factory=dict)  # hash of the first user message -> task
     by_session: dict[str, str] = field(default_factory=dict)     # session id -> task, once matched
@@ -327,7 +328,8 @@ class Relay:
             endpoint = await self.bench.store.endpoint(model.endpoint_id)
             target = self.targets[run_id] = Target(base_url=endpoint.base_url,
                                                    api_key=self.bench.store.api_key(endpoint.endpoint_id),
-                                                   token=run.relay_token)
+                                                   token=run.relay_token,
+                                                   send_rid=endpoint.name in self.bench.settings.relay_rid_endpoints)
             target.instructions = self._instructions(run)
         return target
 
@@ -395,6 +397,8 @@ class Relay:
         call = Call(call_id=secrets.token_hex(8), run_id=run_id, task=self._task(target, request, body),
                     started=time.monotonic(), started_at=_now(),
                     prompt_chars=len(json.dumps(body.get("messages") or [])) + len(json.dumps(body.get("tools") or [])))
+        if target.send_rid:  # the engine's request id names run, task and call (see Settings.relay_rid_endpoints)
+            body["rid"] = f"{run_id}:{call.task or '-'}:{call.call_id}"
         self.inflight[call.call_id] = call
         self.timeline.add_call(call)
         if call.task:

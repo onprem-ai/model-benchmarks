@@ -117,6 +117,7 @@ docker daemon resolves the bind mounts of the task containers Harbor starts.
 | `HARBOR_SRC` | `../../harbor` | the Harbor fork checkout |
 | `HARBOR_MAX_CONCURRENT` | `32` | tasks at once across all runs |
 | `BENCH_PORT`, `HARBOR_PORT` | `8400`, `8390` | published ports |
+| `BENCH_RELAY_RID_ENDPOINTS` | (none) | endpoints (by name, comma-separated) whose calls carry SGLang's request id `rid` = `<run>:<task>:<call>`, so an engine that counts per request (routing statistics) can attribute them to tasks; only for engines that accept the field |
 | `BENCH_BIND` | `127.0.0.1` | address the app is published on (Linux: the docker bridge address, for the relay) |
 | `BENCH_RELAY_URL_TASKS` | `http://host.docker.internal:8400` | the app as task containers reach it |
 

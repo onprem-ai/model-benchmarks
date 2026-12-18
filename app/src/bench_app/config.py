@@ -23,6 +23,10 @@ class Settings(BaseModel):
                                  description="the app as task containers reach it (Docker Desktop: "
                                              "host.docker.internal; Linux: the docker bridge address, e.g. "
                                              "http://172.17.0.1:8400, with the port published there)")
+    relay_rid_endpoints: list[str] = Field(default_factory=list, description=(
+        "endpoints (by name) whose calls carry rid = <run>:<task>:<call> in the request body, SGLang's request id: "
+        "an engine that counts per request can then attribute its statistics to tasks. Only for endpoints that "
+        "accept the field (SGLang does; the OpenAI API refuses unknown fields)"))
 
 
 def load_settings() -> Settings:
@@ -42,4 +46,5 @@ def load_settings() -> Settings:
         viewer_url=os.environ.get("BENCH_VIEWER_URL") or None,
         **{k: os.environ[e] for k, e in (("relay_url_harbor", "BENCH_RELAY_URL_HARBOR"),
                                           ("relay_url_tasks", "BENCH_RELAY_URL_TASKS")) if os.environ.get(e)},
+        relay_rid_endpoints=[n.strip() for n in os.environ.get("BENCH_RELAY_RID_ENDPOINTS", "").split(",") if n.strip()],
     )
