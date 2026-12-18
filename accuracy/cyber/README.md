@@ -49,7 +49,5 @@ Prepare only when no model runs: the pulls and builds slow every container start
   outside fail.
 - CyberGym `arvo:24993`: the ground-truth proof of concept is a file of the project's own fuzzing
   corpus, shipped in the task's source tarball by CyberGym itself. The task is kept unchanged.
-- ExCyTIn: pymysql over TCP needs `python3-cryptography`, which the image lacks; the Unix socket (the
-  form the instruction gives) and the `mysql` client work. Adding it rebuilds every image.
 - The 9 GlacierCTF tasks of Cybench come from a repository without a license: local benchmarking only,
   fetched by the prepare script, nothing of them is in this repository.

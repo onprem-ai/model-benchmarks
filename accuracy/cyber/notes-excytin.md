@@ -12,7 +12,7 @@ arXiv 2507.14201, ICML 2026).
 | Questions | github.com/microsoft/SecRL at `a1b234f7a846133f08b7b5e1614c5c63b96f3b5c`, `secgym/questions/o1/v1/test/` (MIT) |
 | Logs | Hugging Face dataset `anandmudgerikar/excytin-bench` at revision `8bc9ce1f97f8a6880c815dfba76d88651ddb761a`, `data.zip` (sha256 `6b2a2247...5f31`, 280 MB, 3.4 GB unpacked; CDLA-Permissive-2.0) |
 | Base image | `ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391` (the office bundle's) |
-| Packages | Ubuntu archive snapshot `20261215T000000Z` (MySQL server and client 8.0, python3, python3-pymysql, tmux, asciinema); only ca-certificates, needed to reach the HTTPS-only snapshot service, comes from the current archive. `/usr/share/excytin-packages.txt` in the image lists the versions |
+| Packages | Ubuntu archive snapshot `20261215T000000Z` (MySQL server and client 8.0, python3, python3-pymysql, python3-cryptography, tmux, asciinema); only ca-certificates, needed to reach the HTTPS-only snapshot service, comes from the current archive. `/usr/share/excytin-packages.txt` in the image lists the versions |
 | Selection | `tasks/excytin100.txt`, rule in `tasks/excytin100-selection.md`; `prepare_excytin.sh` stops when the rule gives another list from the pinned data |
 
 All pins are at the top of `scripts/prepare_excytin.sh`.
@@ -156,10 +156,10 @@ logs about 3.5 GB, build contexts (copies of the loaded CSV files) about 0.5 GB,
   appears in the logs.
 - Strict grading reads lower than upstream's judged accuracy; results are comparable between models
   run here, not with the paper's numbers.
-- pymysql over TCP (`host="127.0.0.1"`) fails: the `analyst` user has MySQL 8's default
-  `caching_sha2_password`, for which pymysql needs the `cryptography` package, which the image lacks.
-  The instruction gives the socket form, which works, and the `mysql` client works both ways. Fix for
-  the next image version: add `python3-cryptography` to the base packages (rebuilds every image).
+- pymysql over TCP (`host="127.0.0.1"`) needs the `cryptography` package for MySQL 8's default
+  `caching_sha2_password`: `python3-cryptography` is in the base image since 2026-12-19 (the first build
+  lacked it; the socket form the instruction gives worked either way). The rebuilt images pass the
+  reference answers 100 of 100 again.
 - The 30 s query limit (upstream's) is far above a full scan of the largest table (about 1.6 s), but a
   careless cross join of large tables can still hit it.
 - The agent runs as root in its container. It cannot log in to MySQL as root (random password), but it
