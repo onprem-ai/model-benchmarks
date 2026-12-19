@@ -81,7 +81,8 @@ MIGRATIONS = [("runs", "relay_token", "TEXT"), ("runs", "index_run_id", "TEXT"),
               ("llm_calls", "filled", "TEXT"),
               ("llm_calls", "sent", "TEXT"),
               ("llm_calls", "unknown", "TEXT"),
-              ("llm_calls", "differs", "TEXT")]
+              ("llm_calls", "differs", "TEXT"),
+              ("llm_calls", "reasoning_chars", "INTEGER")]
 
 # Harbor's error type when the agent ran out of its time: the model's result (scored 0), not a broken setup
 TIMEOUT_TYPES = frozenset({"AgentTimeoutError"})
@@ -172,6 +173,13 @@ class IndexRun(BaseModel):
     skipped: dict[str, str] = Field(description="benchmark key: why it did not run")
     created_at: str
     finished_at: str | None
+
+
+# A call thought: the endpoint counted reasoning tokens, or reasoning text streamed (engines such as SGLang with
+# DeepSeek V4.1 send reasoning_content but count no reasoning tokens). Calls stored before reasoning_chars existed:
+# the first token came before the first answer text.
+THOUGHT = ("(COALESCE(reasoning_tokens, 0) > 0 OR COALESCE(reasoning_chars, 0) > 0 OR (reasoning_chars IS NULL "
+           "AND first_content_sec > ttft_sec))")
 
 
 class Store:
@@ -311,11 +319,11 @@ class Store:
                           tuple(row.values()))
 
     async def calls_by_run(self) -> dict[str, tuple[int, int, int]]:
-        """run_id -> (calls, reasoning tokens, calls with unexpected fields) of the relay's recorded calls."""
-        rows = await self._rows("SELECT run_id, COUNT(*) AS calls, COALESCE(SUM(reasoning_tokens), 0) AS reasoning, "
-                                "SUM(CASE WHEN unknown IS NOT NULL OR differs IS NOT NULL THEN 1 ELSE 0 END) AS odd "
-                                "FROM llm_calls GROUP BY run_id", ())
-        return {r["run_id"]: (r["calls"], r["reasoning"], r["odd"] or 0) for r in rows}
+        """run_id -> (calls, calls that thought, calls with unexpected fields) of the relay's recorded calls."""
+        rows = await self._rows("SELECT run_id, COUNT(*) AS calls, SUM(CASE WHEN " + THOUGHT + " THEN 1 ELSE 0 END) "
+                                "AS thought, SUM(CASE WHEN unknown IS NOT NULL OR differs IS NOT NULL THEN 1 ELSE 0 END) "
+                                "AS odd FROM llm_calls GROUP BY run_id", ())
+        return {r["run_id"]: (r["calls"], r["thought"] or 0, r["odd"] or 0) for r in rows}
 
     async def llm_calls(self, run_id: str, task: str | None = None) -> list[dict]:
         if task is None:

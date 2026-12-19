@@ -430,8 +430,10 @@ class IndexCell(BaseModel):
     n_checks: int = Field(description="runs with another agent (oracle, nop): checks of the task set, not results")
     n_tests: int = Field(default=0, description="partial runs (limit or tasks): tests, not results")
     latest_test: Run | None = None
-    reasoning_tokens: int | None = Field(default=None, description="reasoning tokens of the run's model calls; "
-                                         "0: the model did not think; none: no relay figures")
+    thinking_calls: int | None = Field(default=None, description="the run's model calls that thought (reasoning "
+                                       "tokens counted or reasoning text streamed); 0: the model did not think; none: "
+                                       "no relay figures")
+    calls: int = Field(default=0, description="the run's model calls the relay recorded")
     unexpected_calls: int = Field(default=0, description="the run's model calls that carried fields the relay does "
                                   "not know or other values than the model's settings (llm_stats has which)")
 
@@ -1436,7 +1438,8 @@ class Bench:
                 calls, thought, odd = by_run.get(latest.run_id, (0, 0, 0)) if latest else (0, 0, 0)
                 cells.append(IndexCell(benchmark_key=b.key, run=latest, n_runs=len(mine), n_checks=checks,
                                        n_tests=len(tests), latest_test=tests[0] if tests else None,
-                                       reasoning_tokens=thought if calls else None, unexpected_calls=odd))
+                                       thinking_calls=thought if calls else None, calls=calls,
+                                       unexpected_calls=odd))
             rows.append(IndexRow(model=model, cells=cells,
                                  complete=sum(1 for c in cells if c.run and c.run.state == "finished" and c.run.outcome != "failed")))
         return rows

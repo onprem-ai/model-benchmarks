@@ -85,7 +85,9 @@ is refused unless the run is a test run (`limit` or `tasks`).
 
 A model set to reason (`reasoning_effort`) whose first 8 answered calls in a run carry no reasoning has a broken
 setup: the relay pauses the run, and `run_status` says why in its `hint` (`resume_run` if the model does not reason
-by design). The index marks every cell with relay figures `thinking` or `no thinking` (warn colour when the model
+by design). A call counts as thinking when the endpoint counted reasoning tokens or reasoning text streamed
+(SGLang with DeepSeek V4.1 streams `reasoning_content` but reports no reasoning tokens). The index marks every cell
+with relay figures `thinking` or `no thinking` (warn colour when the model
 was set to reason), so two models are only compared side by side when they thought alike.
 
 Tokens per second while calls stream are estimated from the streamed text: one chunk can carry several

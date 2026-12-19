@@ -310,6 +310,7 @@ class Call:
                 "duration_sec": None if self.ended is None else round(self.ended - self.started, 3),
                 "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": self.completion_tokens(),
                 "reasoning_tokens": details.get("reasoning_tokens"), "cached_tokens": prompt_details.get("cached_tokens"),
+                "reasoning_chars": self.reasoning_total,
                 "finish_reason": self.finish_reason, "status": self.status, "error": self.error,
                 "filled": self.filled, "sent": self.sent, "unknown": self.unknown, "differs": self.differs}
 

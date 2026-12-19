@@ -229,7 +229,7 @@ async def test_a_run_whose_reasoning_model_does_not_think_is_paused_and_marked(c
     assert stats["unknown_fields"] == {} and stats["differing"] == {}
     assert cell_unexpected(await client.get("/api/index"), "ob") == 0
     cell = next(c for c in (await client.get("/api/index")).json()[0]["cells"] if c["benchmark_key"] == "ob")
-    assert cell["run"]["run_id"] == run_id and cell["reasoning_tokens"] == 0
+    assert cell["run"]["run_id"] == run_id and cell["thinking_calls"] == 0 and cell["calls"] == REASONING_CHECK_CALLS
 
 
 @respx.mock
@@ -253,6 +253,26 @@ async def test_relay_passes_unknown_fields_on_and_warns_about_them_and_about_oth
     cell = next(c for c in (await client.get("/api/index")).json()[0]["cells"] if c["benchmark_key"] == "ob")
     assert cell["unexpected_calls"] == 0  # a test run (limit 1) is no index cell
     assert cell["latest_test"]["run_id"] == run_id
+
+
+@respx.mock
+async def test_thinking_counts_from_streamed_reasoning_when_the_engine_counts_no_reasoning_tokens(client):
+    """SGLang with DeepSeek V4.1 streams reasoning_content but reports no reasoning tokens: the call still thought."""
+    mock_harbor()
+    await setup_model(client)
+    model_id = (await client.get("/api/models")).json()[0]["model_id"]
+    run_id = (await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "ob"})).json()["run_id"]
+    submit = [c for c in respx.calls if c.request.url.path == "/jobs/submit"][-1]
+    token = json.loads(submit.request.content)["config"]["agents"][0]["kwargs"]["llm_kwargs"]["api_key"]
+    uncounted = SSE.replace(', "completion_tokens_details": {"reasoning_tokens": 2}', "")
+    assert "reasoning_tokens" not in uncounted and "reasoning_content" in uncounted
+    respx.post("http://gw/v1/chat/completions").mock(return_value=httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=uncounted.encode()))
+    r = await client.post(f"/relay/{run_id}/v1/chat/completions", json={"model": "org/model-a", "messages": [
+        {"role": "user", "content": "hi"}]}, headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200, r.text
+    cell = next(c for c in (await client.get("/api/index")).json()[0]["cells"] if c["benchmark_key"] == "ob")
+    assert cell["thinking_calls"] == 1 and cell["calls"] == 1
 
 
 @respx.mock
