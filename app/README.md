@@ -65,6 +65,12 @@ id where the agent sends one, else by the task's instruction in the conversation
 Aider's helper calls (commit messages) carry neither and count as not attributed. `start_run` with
 `relay=false` gives the agents the endpoint directly (then there are no call figures).
 
+The relay also sends the model's own settings (`temperature`, `top_p`, `reasoning_effort` of `add_model`) on
+every call that lacks them: agents and their client libraries drop or leave out these fields (terminus-2 through
+LiteLLM drops `reasoning_effort` for an `openai/<name>` model), and a model like DeepSeek V4.1 then answers
+without thinking. A call that sets a field itself keeps its value. `llm_stats` counts the calls the relay filled
+(`filled_calls`); each call row names the fields (`filled`). With `relay=false` the settings depend on the agent.
+
 Tokens per second while calls stream are estimated from the streamed text: one chunk can carry several
 tokens (speculative decoding), so chunks are not counted as tokens. Each run learns its tokens per
 character from its finished calls; when a call ends, the endpoint's own count (usage) settles the

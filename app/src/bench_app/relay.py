@@ -121,6 +121,10 @@ class Meter:
 DISCONNECT_CHECK_SEC = 2.0
 
 
+# the model settings the relay enforces on every call (store.Model fields; sent as the same OpenAI fields)
+MODEL_SETTINGS = ("temperature", "top_p", "reasoning_effort")
+
+
 def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
@@ -249,6 +253,7 @@ class Call:
     finish_reason: str | None = None
     status: int | None = None
     error: str | None = None
+    filled: str | None = None       # the model's settings the relay put into the call because it lacked them
 
     @property
     def phase(self) -> str:
@@ -286,7 +291,8 @@ class Call:
                 "duration_sec": None if self.ended is None else round(self.ended - self.started, 3),
                 "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": self.completion_tokens(),
                 "reasoning_tokens": details.get("reasoning_tokens"), "cached_tokens": prompt_details.get("cached_tokens"),
-                "finish_reason": self.finish_reason, "status": self.status, "error": self.error}
+                "finish_reason": self.finish_reason, "status": self.status, "error": self.error,
+                "filled": self.filled}
 
 
 @dataclass
@@ -295,6 +301,7 @@ class Target:
     api_key: str
     token: str
     send_rid: bool = False                                       # the endpoint takes SGLang's rid (settings)
+    settings: dict = field(default_factory=dict)                 # the model's sampling settings that are set
     instructions: dict[str, str] = field(default_factory=dict)   # task -> normalized instruction
     by_conversation: dict[str, str | None] = field(default_factory=dict)  # hash of the first user message -> task
     by_session: dict[str, str] = field(default_factory=dict)     # session id -> task, once matched
@@ -329,7 +336,9 @@ class Relay:
             target = self.targets[run_id] = Target(base_url=endpoint.base_url,
                                                    api_key=self.bench.store.api_key(endpoint.endpoint_id),
                                                    token=run.relay_token,
-                                                   send_rid=endpoint.name in self.bench.settings.relay_rid_endpoints)
+                                                   send_rid=endpoint.name in self.bench.settings.relay_rid_endpoints,
+                                                   settings={k: getattr(model, k) for k in MODEL_SETTINGS
+                                                             if getattr(model, k) is not None})
             target.instructions = self._instructions(run)
         return target
 
@@ -391,12 +400,19 @@ class Relay:
             body = await request.json()
         except ValueError:
             return JSONResponse({"error": {"message": "the request body is not JSON"}}, status_code=400)
+        # The model's own settings reach the engine whatever the agent sends: an agent (or its client library,
+        # e.g. LiteLLM for an openai/<name> model it does not know) may drop reasoning_effort or leave out
+        # temperature and top_p. Only fields the call lacks are filled; the call records which.
+        filled = [k for k, v in target.settings.items() if body.get(k) is None]
+        for k in filled:
+            body[k] = target.settings[k]
         client_stream = bool(body.get("stream"))
         body["stream"] = True
         body["stream_options"] = {**(body.get("stream_options") or {}), "include_usage": True}
         call = Call(call_id=secrets.token_hex(8), run_id=run_id, task=self._task(target, request, body),
                     started=time.monotonic(), started_at=_now(),
                     prompt_chars=len(json.dumps(body.get("messages") or [])) + len(json.dumps(body.get("tools") or [])))
+        call.filled = ",".join(filled) or None
         if target.send_rid:  # the engine's request id names run, task and call (see Settings.relay_rid_endpoints)
             body["rid"] = f"{run_id}:{call.task or '-'}:{call.call_id}"
         self.inflight[call.call_id] = call

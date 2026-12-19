@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS index_runs (
 """
 # columns added after the first release: (table, column, type)
 MIGRATIONS = [("runs", "relay_token", "TEXT"), ("runs", "index_run_id", "TEXT"),
-              ("runs", "n_benchmark_tasks", "INTEGER"), ("runs", "n_timeouts", "INTEGER NOT NULL DEFAULT 0")]
+              ("runs", "n_benchmark_tasks", "INTEGER"), ("runs", "n_timeouts", "INTEGER NOT NULL DEFAULT 0"),
+              ("llm_calls", "filled", "TEXT")]
 
 # Harbor's error type when the agent ran out of its time: the model's result (scored 0), not a broken setup
 TIMEOUT_TYPES = frozenset({"AgentTimeoutError"})

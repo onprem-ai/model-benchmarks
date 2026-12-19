@@ -139,6 +139,8 @@ class LlmFigures(BaseModel):
     reasoning_tokens: int
     cached_tokens: int
     length_stops: int = Field(description="calls cut at the output limit (finish_reason length)")
+    filled_calls: int = Field(default=0, description="calls that lacked one of the model's settings (temperature, "
+                                                    "top_p, reasoning_effort); the relay put the model's value in")
 
 
 class LlmTask(LlmFigures):
@@ -954,7 +956,8 @@ class Bench:
                     completion_tokens=sum(r["completion_tokens"] or 0 for r in rows),
                     reasoning_tokens=sum(r["reasoning_tokens"] or 0 for r in rows),
                     cached_tokens=sum(r["cached_tokens"] or 0 for r in rows),
-                    length_stops=sum(1 for r in rows if r["finish_reason"] == "length"))
+                    length_stops=sum(1 for r in rows if r["finish_reason"] == "length"),
+                    filled_calls=sum(1 for r in rows if r.get("filled")))
 
     async def throughput(self, history_seconds: int = 0, wait_seconds: float = 0,
                          timeline_seconds: int = 0, calls_seconds: int = 0) -> Throughput:

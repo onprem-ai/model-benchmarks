@@ -164,6 +164,25 @@ async def test_relay_assembles_the_answer_and_measures_the_call(client):
 
 
 @respx.mock
+async def test_relay_puts_the_models_settings_into_calls_that_lack_them(client):
+    """Agents drop reasoning_effort (LiteLLM filters it for an openai/<name> model) or leave out the sampling:
+    the relay sends the model's own settings, keeps what a call sets itself, and counts the calls it filled."""
+    run_id, token, _ = await start(client)
+    route = upstream()
+    headers = {"Authorization": f"Bearer {token}", "X-Session-ID": "1-1_0__AbC12__agent"}
+    bare = {"model": "org/model-a", "messages": [{"role": "user", "content": "hi"}]}
+    own = {**bare, "temperature": 0.2, "reasoning_effort": "low", "top_p": 0.5}
+    for body in (bare, own):
+        r = await client.post(f"/relay/{run_id}/v1/chat/completions", json=body, headers=headers)
+        assert r.status_code == 200, r.text
+    sent = [json.loads(c.request.content) for c in route.calls]
+    assert (sent[0]["temperature"], sent[0]["top_p"], sent[0]["reasoning_effort"]) == (0.6, 0.95, "high")
+    assert (sent[1]["temperature"], sent[1]["top_p"], sent[1]["reasoning_effort"]) == (0.2, 0.5, "low")
+    err, stats = await call(client, "llm_stats", run=run_id)
+    assert not err and stats["calls"] == 2 and stats["filled_calls"] == 1, stats
+
+
+@respx.mock
 async def test_relay_passes_a_stream_through(client):
     run_id, token, _ = await start(client)
     upstream()
