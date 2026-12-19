@@ -123,6 +123,10 @@ DISCONNECT_CHECK_SEC = 2.0
 
 # the model settings the relay enforces on every call (store.Model fields; sent as the same OpenAI fields)
 MODEL_SETTINGS = ("temperature", "top_p", "reasoning_effort")
+# the request fields each call records as sent (after the relay filled the model's settings)
+SENT_FIELDS = MODEL_SETTINGS + ("max_tokens", "max_completion_tokens")
+# a model set to reason whose first calls this many finished calls show no reasoning: the run is paused
+REASONING_CHECK_CALLS = 8
 
 
 def _now() -> str:
@@ -254,6 +258,7 @@ class Call:
     status: int | None = None
     error: str | None = None
     filled: str | None = None       # the model's settings the relay put into the call because it lacked them
+    sent: str | None = None         # JSON: the sampling fields the call carried (SENT_FIELDS, tools: count)
 
     @property
     def phase(self) -> str:
@@ -292,7 +297,7 @@ class Call:
                 "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": self.completion_tokens(),
                 "reasoning_tokens": details.get("reasoning_tokens"), "cached_tokens": prompt_details.get("cached_tokens"),
                 "finish_reason": self.finish_reason, "status": self.status, "error": self.error,
-                "filled": self.filled}
+                "filled": self.filled, "sent": self.sent}
 
 
 @dataclass
@@ -320,6 +325,9 @@ class Relay:
         self.prompt_tokens_per_char: dict[str, float] = {}     # per run: request size to prompt tokens computed
         self.timeline = Timeline()                             # per agent and second: phase and tokens
         self.tokens_per_char: dict[str, float] = {}           # run -> learnt from its finished calls' usage
+        self.reasoning_watch: dict[str, list[int]] = {}       # run -> [answered calls, calls with reasoning]
+        self.no_reasoning: dict[str, str] = {}                # run -> why it was paused (model set to reason, none came)
+        self._tasks: set[asyncio.Task] = set()
 
     async def aclose(self) -> None:
         await self.http.aclose()
@@ -413,6 +421,8 @@ class Relay:
                     started=time.monotonic(), started_at=_now(),
                     prompt_chars=len(json.dumps(body.get("messages") or [])) + len(json.dumps(body.get("tools") or [])))
         call.filled = ",".join(filled) or None
+        call.sent = json.dumps({**{k: body[k] for k in SENT_FIELDS if body.get(k) is not None},
+                                "tools": len(body.get("tools") or [])}, sort_keys=True)
         if target.send_rid:  # the engine's request id names run, task and call (see Settings.relay_rid_endpoints)
             body["rid"] = f"{run_id}:{call.task or '-'}:{call.call_id}"
         self.inflight[call.call_id] = call
@@ -607,6 +617,38 @@ class Relay:
             await self.bench.store.add_llm_call(call.row())
         except Exception:  # the numbers are a view; a failed write must not fail the agent's call
             log.exception("could not store model call %s", call.call_id)
+        self._watch_reasoning(call)
+
+    def _watch_reasoning(self, call: Call) -> None:
+        """A model set to reason whose first answered calls carry no reasoning runs with the wrong setup (the
+        setting got lost on the way, or the engine ignores it): pause the run at once rather than spend a night."""
+        target = self.targets.get(call.run_id)
+        if (target is None or "reasoning_effort" not in target.settings or call.error
+                or call.run_id in self.no_reasoning or not call.completion_tokens()):
+            return
+        watch = self.reasoning_watch.setdefault(call.run_id, [0, 0])
+        if watch[1]:
+            return  # reasoning seen: the setup works
+        watch[0] += 1
+        reasoned = call.reasoning_total > 0 or ((call.usage or {}).get("completion_tokens_details") or {}).get("reasoning_tokens")
+        if reasoned:
+            watch[1] += 1
+            return
+        if watch[0] >= REASONING_CHECK_CALLS:
+            why = (f"the model is set to reasoning_effort {target.settings['reasoning_effort']}, but its first "
+                   f"{watch[0]} answered calls carried no reasoning: the run was paused. Check the endpoint with "
+                   "check_model; resume_run if the model does not reason by design")
+            self.no_reasoning[call.run_id] = why
+            log.warning("run %s: %s", call.run_id, why)
+            task = asyncio.create_task(self._pause(call.run_id))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _pause(self, run_id: str) -> None:
+        try:
+            await self.bench.pause(run_id)
+        except Exception:
+            log.exception("could not pause run %s", run_id)
 
     # ------------------------------------------------ what the views read
     def throughput(self, run_id: str) -> float:

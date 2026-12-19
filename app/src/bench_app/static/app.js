@@ -100,6 +100,12 @@ async function showIndex() {
       const lines = [];
       if (run.state !== "finished" || run.n_finished < run.n_tasks || run.partial)
         lines.push(`<div class="line state-${esc(run.state)}">${esc(runLabel(run))} ${ofTasks(run)}</div>`);
+      // whether the model thought: comparisons between models are only fair when they did alike; a model set to
+      // reason that did not is a broken setup (warn colour)
+      if (cell.reasoning_tokens != null)
+        lines.push(cell.reasoning_tokens > 0
+          ? `<div class="line" title="${cell.reasoning_tokens.toLocaleString()} reasoning tokens">thinking</div>`
+          : `<div class="line${row.model.reasoning_effort ? " errs" : ""}" title="${row.model.reasoning_effort ? `set to reasoning_effort ${esc(row.model.reasoning_effort)}, but no call carried reasoning` : "no call carried reasoning"}">no thinking</div>`);
       if (run.n_timeouts) lines.push(`<div class="line">${run.n_timeouts} timeout${run.n_timeouts > 1 ? "s" : ""}</div>`);
       if (run.n_errors) lines.push(`<div class="line errs">${run.n_errors} error${run.n_errors > 1 ? "s" : ""}</div>`);
       html += `<td class="cell${sc(b)}"><a href="#/run/${esc(run.run_id)}" style="color:inherit">

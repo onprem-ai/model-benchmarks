@@ -1,10 +1,11 @@
 """The model relay and index runs."""
+import asyncio
 import json
 
 import httpx
 import respx
 
-from bench_app.relay import Call, Meter, Timeline
+from bench_app.relay import REASONING_CHECK_CALLS, Call, Meter, Timeline
 
 
 def test_timeline_shows_per_second_what_an_agents_calls_do():
@@ -180,6 +181,48 @@ async def test_relay_puts_the_models_settings_into_calls_that_lack_them(client):
     assert (sent[1]["temperature"], sent[1]["top_p"], sent[1]["reasoning_effort"]) == (0.2, 0.5, "low")
     err, stats = await call(client, "llm_stats", run=run_id)
     assert not err and stats["calls"] == 2 and stats["filled_calls"] == 1, stats
+
+
+SSE_NO_REASONING = "".join(f"data: {json.dumps(c)}\n\n" for c in [
+    {"id": "c2", "model": "org/model-a", "created": 1, "choices": [{"index": 0, "delta": {"role": "assistant"}}]},
+    {"id": "c2", "choices": [{"index": 0, "delta": {"content": "ls -la"}, "finish_reason": "stop"}]},
+    {"id": "c2", "choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 3}},
+]) + "data: [DONE]\n\n"
+
+
+@respx.mock
+async def test_a_run_whose_reasoning_model_does_not_think_is_paused_and_marked(client):
+    """The night DeepSeek ran every benchmark without thinking must not happen again: a model set to reason whose
+    first answered calls carry no reasoning gets its run paused with a hint, and the index cell says no thinking."""
+    mock_harbor()
+    pause = respx.post(f"{HARBOR}/jobs/{JOB}/pause").mock(return_value=httpx.Response(200, json={"job": job()}))
+    await setup_model(client)  # reasoning_effort high
+    model_id = (await client.get("/api/models")).json()[0]["model_id"]
+    r = await client.post("/api/runs", json={"model_id": model_id, "benchmark_key": "ob"})
+    assert r.status_code == 201, r.text
+    run_id = r.json()["run_id"]
+    submit = [c for c in respx.calls if c.request.url.path == "/jobs/submit"][-1]
+    token = json.loads(submit.request.content)["config"]["agents"][0]["kwargs"]["llm_kwargs"]["api_key"]
+    respx.post("http://gw/v1/chat/completions").mock(return_value=httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=SSE_NO_REASONING.encode()))
+    body = {"model": "org/model-a", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4096}
+    for i in range(REASONING_CHECK_CALLS):
+        assert not pause.called, f"paused after {i} calls"
+        r = await client.post(f"/relay/{run_id}/v1/chat/completions", json=body,
+                              headers={"Authorization": f"Bearer {token}", "X-Session-ID": "1-1_0__AbC12__agent"})
+        assert r.status_code == 200, r.text
+    for _ in range(20):
+        if pause.called:
+            break
+        await asyncio.sleep(0.01)
+    assert pause.called
+    err, status = await call(client, "run_status", run=run_id)
+    assert "carried no reasoning" in status["hint"] and "paused" in status["hint"]
+    err, stats = await call(client, "llm_stats", run=run_id)
+    sent = json.loads(next(iter(stats["sent"])))
+    assert sent == {"max_tokens": 4096, "reasoning_effort": "high", "temperature": 0.6, "tools": 0, "top_p": 0.95}
+    cell = next(c for c in (await client.get("/api/index")).json()[0]["cells"] if c["benchmark_key"] == "ob")
+    assert cell["run"]["run_id"] == run_id and cell["reasoning_tokens"] == 0
 
 
 @respx.mock

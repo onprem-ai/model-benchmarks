@@ -69,7 +69,14 @@ The relay also sends the model's own settings (`temperature`, `top_p`, `reasonin
 every call that lacks them: agents and their client libraries drop or leave out these fields (terminus-2 through
 LiteLLM drops `reasoning_effort` for an `openai/<name>` model), and a model like DeepSeek V4.1 then answers
 without thinking. A call that sets a field itself keeps its value. `llm_stats` counts the calls the relay filled
-(`filled_calls`); each call row names the fields (`filled`). With `relay=false` the settings depend on the agent.
+(`filled_calls`); each call row names the fields (`filled`) and records the sampling fields it carried in the
+end (`sent`: temperature, top_p, reasoning_effort, max_tokens, the number of tools; `llm_stats` lists each
+combination with its call count). With `relay=false` the settings depend on the agent.
+
+A model set to reason (`reasoning_effort`) whose first 8 answered calls in a run carry no reasoning has a broken
+setup: the relay pauses the run, and `run_status` says why in its `hint` (`resume_run` if the model does not reason
+by design). The index marks every cell with relay figures `thinking` or `no thinking` (warn colour when the model
+was set to reason), so two models are only compared side by side when they thought alike.
 
 Tokens per second while calls stream are estimated from the streamed text: one chunk can carry several
 tokens (speculative decoding), so chunks are not counted as tokens. Each run learns its tokens per

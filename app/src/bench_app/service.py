@@ -5,6 +5,7 @@ Rules for what comes back: compact (a 150-task run does not dump 150 rows unless
 benchmarks by key), and every error says what to do next.
 """
 import asyncio
+import collections
 import json
 import logging
 import secrets
@@ -141,6 +142,8 @@ class LlmFigures(BaseModel):
     length_stops: int = Field(description="calls cut at the output limit (finish_reason length)")
     filled_calls: int = Field(default=0, description="calls that lacked one of the model's settings (temperature, "
                                                     "top_p, reasoning_effort); the relay put the model's value in")
+    sent: dict[str, int] = Field(default_factory=dict, description="the sampling fields the calls carried "
+                                 "(after the relay filled the model's settings), each combination with its call count")
 
 
 class LlmTask(LlmFigures):
@@ -421,6 +424,8 @@ class IndexCell(BaseModel):
     n_checks: int = Field(description="runs with another agent (oracle, nop): checks of the task set, not results")
     n_tests: int = Field(default=0, description="partial runs (limit or tasks): tests, not results")
     latest_test: Run | None = None
+    reasoning_tokens: int | None = Field(default=None, description="reasoning tokens of the run's model calls; "
+                                         "0: the model did not think; none: no relay figures")
 
 
 class IndexRow(BaseModel):
@@ -935,6 +940,9 @@ class Bench:
             s = await self.llm_stats(run.run_id)
             status.llm = LlmBrief(in_flight=s.in_flight, tok_s_now=s.tok_s_now, ttft_p50_sec=s.ttft_p50_sec,
                                   tok_s_p50=s.tok_s_p50, calls=s.calls, errors=s.errors)
+            why = self.relay.no_reasoning.get(run.run_id) if self.relay else None
+            if why:
+                status.hint = why
         return status
 
     # ------------------------------------------------ model calls (relay)
@@ -957,7 +965,8 @@ class Bench:
                     reasoning_tokens=sum(r["reasoning_tokens"] or 0 for r in rows),
                     cached_tokens=sum(r["cached_tokens"] or 0 for r in rows),
                     length_stops=sum(1 for r in rows if r["finish_reason"] == "length"),
-                    filled_calls=sum(1 for r in rows if r.get("filled")))
+                    filled_calls=sum(1 for r in rows if r.get("filled")),
+                    sent=dict(collections.Counter(r["sent"] for r in rows if r.get("sent"))))
 
     async def throughput(self, history_seconds: int = 0, wait_seconds: float = 0,
                          timeline_seconds: int = 0, calls_seconds: int = 0) -> Throughput:
@@ -1390,6 +1399,7 @@ class Bench:
     # ------------------------------------------------ the index
     async def index(self) -> list[IndexRow]:
         rows = []
+        reasoning = await self.store.reasoning_by_run()
         for model in await self.store.models():
             runs = await self.store.runs(model.model_id)
             cells = []
@@ -1398,8 +1408,10 @@ class Bench:
                 latest = await self.refresh(mine[0]) if mine else None
                 checks = sum(1 for r in runs if r.benchmark_key == b.key and r.agent != b.agent)
                 tests = [r for r in runs if r.benchmark_key == b.key and r.agent == b.agent and r.partial]
+                calls, thought = reasoning.get(latest.run_id, (0, 0)) if latest else (0, 0)
                 cells.append(IndexCell(benchmark_key=b.key, run=latest, n_runs=len(mine), n_checks=checks,
-                                       n_tests=len(tests), latest_test=tests[0] if tests else None))
+                                       n_tests=len(tests), latest_test=tests[0] if tests else None,
+                                       reasoning_tokens=thought if calls else None))
             rows.append(IndexRow(model=model, cells=cells,
                                  complete=sum(1 for c in cells if c.run and c.run.state == "finished" and c.run.outcome != "failed")))
         return rows
