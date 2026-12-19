@@ -142,8 +142,14 @@ class LlmFigures(BaseModel):
     length_stops: int = Field(description="calls cut at the output limit (finish_reason length)")
     filled_calls: int = Field(default=0, description="calls that lacked one of the model's settings (temperature, "
                                                     "top_p, reasoning_effort); the relay put the model's value in")
-    sent: dict[str, int] = Field(default_factory=dict, description="the sampling fields the calls carried "
-                                 "(after the relay filled the model's settings), each combination with its call count")
+    sent: dict[str, int] = Field(default_factory=dict, description="every field the calls carried (after the relay "
+                                 "filled the model's settings; messages left out, tools counted), each combination "
+                                 "with its call count")
+    unknown_fields: dict[str, int] = Field(default_factory=dict, description="fields the agent sent that the relay "
+                                           "does not know, with their call count: passed on unchanged, but they may "
+                                           "change the result")
+    differing: dict[str, int] = Field(default_factory=dict, description="the model's settings the agent sent with "
+                                      "another value (field=value), with their call count: the agent's value was used")
 
 
 class LlmTask(LlmFigures):
@@ -426,6 +432,8 @@ class IndexCell(BaseModel):
     latest_test: Run | None = None
     reasoning_tokens: int | None = Field(default=None, description="reasoning tokens of the run's model calls; "
                                          "0: the model did not think; none: no relay figures")
+    unexpected_calls: int = Field(default=0, description="the run's model calls that carried fields the relay does "
+                                  "not know or other values than the model's settings (llm_stats has which)")
 
 
 class IndexRow(BaseModel):
@@ -832,6 +840,10 @@ class Bench:
         if agent is None and (problem := self._network_problem(b, agent_networks(b, self.settings, names))):
             raise BenchError(409, problem)
         n_benchmark = len(names)
+        if not relay and agent in (None, b.agent) and not tasks and not limit:
+            raise BenchError(400, f"a full run of {b.title} with its own agent is an index result and goes through the "
+                                  "relay (it fills the model's settings, checks the reasoning, records every call); "
+                                  "relay=false is for test runs only (limit or tasks)")
         if tasks:
             unknown = sorted(set(tasks) - set(names))
             if unknown:
@@ -943,6 +955,15 @@ class Bench:
             why = self.relay.no_reasoning.get(run.run_id) if self.relay else None
             if why:
                 status.hint = why
+            odd = []
+            if s.unknown_fields:
+                odd.append("fields the relay does not know (" + ", ".join(sorted(s.unknown_fields)) + ")")
+            if s.differing:
+                odd.append("other values than the model's settings (" + ", ".join(sorted(s.differing)) + ")")
+            if odd:
+                note = ("the agent sent " + " and ".join(odd) + ": passed on as sent, they may change the result; "
+                        "llm_stats counts the calls")
+                status.hint = f"{status.hint}; {note}" if status.hint else note
         return status
 
     # ------------------------------------------------ model calls (relay)
@@ -966,7 +987,11 @@ class Bench:
                     cached_tokens=sum(r["cached_tokens"] or 0 for r in rows),
                     length_stops=sum(1 for r in rows if r["finish_reason"] == "length"),
                     filled_calls=sum(1 for r in rows if r.get("filled")),
-                    sent=dict(collections.Counter(r["sent"] for r in rows if r.get("sent"))))
+                    sent=dict(collections.Counter(r["sent"] for r in rows if r.get("sent"))),
+                    unknown_fields=dict(collections.Counter(k for r in rows if r.get("unknown")
+                                                            for k in json.loads(r["unknown"]))),
+                    differing=dict(collections.Counter(f"{k}={json.dumps(v)}" for r in rows if r.get("differs")
+                                                       for k, v in json.loads(r["differs"]).items())))
 
     async def throughput(self, history_seconds: int = 0, wait_seconds: float = 0,
                          timeline_seconds: int = 0, calls_seconds: int = 0) -> Throughput:
@@ -1399,7 +1424,7 @@ class Bench:
     # ------------------------------------------------ the index
     async def index(self) -> list[IndexRow]:
         rows = []
-        reasoning = await self.store.reasoning_by_run()
+        by_run = await self.store.calls_by_run()
         for model in await self.store.models():
             runs = await self.store.runs(model.model_id)
             cells = []
@@ -1408,10 +1433,10 @@ class Bench:
                 latest = await self.refresh(mine[0]) if mine else None
                 checks = sum(1 for r in runs if r.benchmark_key == b.key and r.agent != b.agent)
                 tests = [r for r in runs if r.benchmark_key == b.key and r.agent == b.agent and r.partial]
-                calls, thought = reasoning.get(latest.run_id, (0, 0)) if latest else (0, 0)
+                calls, thought, odd = by_run.get(latest.run_id, (0, 0, 0)) if latest else (0, 0, 0)
                 cells.append(IndexCell(benchmark_key=b.key, run=latest, n_runs=len(mine), n_checks=checks,
                                        n_tests=len(tests), latest_test=tests[0] if tests else None,
-                                       reasoning_tokens=thought if calls else None))
+                                       reasoning_tokens=thought if calls else None, unexpected_calls=odd))
             rows.append(IndexRow(model=model, cells=cells,
                                  complete=sum(1 for c in cells if c.run and c.run.state == "finished" and c.run.outcome != "failed")))
         return rows

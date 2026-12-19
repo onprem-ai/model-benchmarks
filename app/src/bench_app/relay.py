@@ -123,8 +123,19 @@ DISCONNECT_CHECK_SEC = 2.0
 
 # the model settings the relay enforces on every call (store.Model fields; sent as the same OpenAI fields)
 MODEL_SETTINGS = ("temperature", "top_p", "reasoning_effort")
-# the request fields each call records as sent (after the relay filled the model's settings)
-SENT_FIELDS = MODEL_SETTINGS + ("max_tokens", "max_completion_tokens")
+# the request fields the relay knows: what they do to a result is understood (the model's settings, the output
+# limit, the conversation and its tools, streaming). Every other field is passed on unchanged, recorded and warned
+# about: it may change the result without anyone seeing it (a seed, stop words, penalties, chat_template_kwargs).
+KNOWN_FIELDS = frozenset(MODEL_SETTINGS + ("max_tokens", "max_completion_tokens", "model", "messages", "tools",
+                                           "tool_choice", "parallel_tool_calls", "stream", "stream_options"))
+
+
+def _short(value):
+    """A field's value for the record: numbers, booleans and short strings as they are, the rest as cut JSON."""
+    if value is None or isinstance(value, (bool, int, float)) or (isinstance(value, str) and len(value) <= 80):
+        return value
+    text = json.dumps(value, sort_keys=True)
+    return text if len(text) <= 200 else text[:199] + "…"
 # a model set to reason whose first calls this many finished calls show no reasoning: the run is paused
 REASONING_CHECK_CALLS = 8
 
@@ -258,7 +269,10 @@ class Call:
     status: int | None = None
     error: str | None = None
     filled: str | None = None       # the model's settings the relay put into the call because it lacked them
-    sent: str | None = None         # JSON: the sampling fields the call carried (SENT_FIELDS, tools: count)
+    sent: str | None = None         # JSON: every field the call carried in the end (messages and streaming left out,
+                                    # tools as their count)
+    unknown: str | None = None      # JSON: the fields the agent sent that the relay does not know (KNOWN_FIELDS)
+    differs: str | None = None      # JSON: the model's settings the agent sent with another value (kept, not replaced)
 
     @property
     def phase(self) -> str:
@@ -297,7 +311,7 @@ class Call:
                 "prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": self.completion_tokens(),
                 "reasoning_tokens": details.get("reasoning_tokens"), "cached_tokens": prompt_details.get("cached_tokens"),
                 "finish_reason": self.finish_reason, "status": self.status, "error": self.error,
-                "filled": self.filled, "sent": self.sent}
+                "filled": self.filled, "sent": self.sent, "unknown": self.unknown, "differs": self.differs}
 
 
 @dataclass
@@ -411,6 +425,8 @@ class Relay:
         # The model's own settings reach the engine whatever the agent sends: an agent (or its client library,
         # e.g. LiteLLM for an openai/<name> model it does not know) may drop reasoning_effort or leave out
         # temperature and top_p. Only fields the call lacks are filled; the call records which.
+        unknown = {k: _short(v) for k, v in body.items() if k not in KNOWN_FIELDS}
+        differs = {k: body[k] for k, v in target.settings.items() if body.get(k) is not None and body[k] != v}
         filled = [k for k, v in target.settings.items() if body.get(k) is None]
         for k in filled:
             body[k] = target.settings[k]
@@ -421,8 +437,11 @@ class Relay:
                     started=time.monotonic(), started_at=_now(),
                     prompt_chars=len(json.dumps(body.get("messages") or [])) + len(json.dumps(body.get("tools") or [])))
         call.filled = ",".join(filled) or None
-        call.sent = json.dumps({**{k: body[k] for k in SENT_FIELDS if body.get(k) is not None},
+        call.sent = json.dumps({**{k: _short(v) for k, v in body.items()
+                                   if k not in ("messages", "tools", "stream", "stream_options")},
                                 "tools": len(body.get("tools") or [])}, sort_keys=True)
+        call.unknown = json.dumps(unknown, sort_keys=True) if unknown else None
+        call.differs = json.dumps(differs, sort_keys=True) if differs else None
         if target.send_rid:  # the engine's request id names run, task and call (see Settings.relay_rid_endpoints)
             body["rid"] = f"{run_id}:{call.task or '-'}:{call.call_id}"
         self.inflight[call.call_id] = call

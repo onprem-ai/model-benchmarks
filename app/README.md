@@ -69,9 +69,19 @@ The relay also sends the model's own settings (`temperature`, `top_p`, `reasonin
 every call that lacks them: agents and their client libraries drop or leave out these fields (terminus-2 through
 LiteLLM drops `reasoning_effort` for an `openai/<name>` model), and a model like DeepSeek V4.1 then answers
 without thinking. A call that sets a field itself keeps its value. `llm_stats` counts the calls the relay filled
-(`filled_calls`); each call row names the fields (`filled`) and records the sampling fields it carried in the
-end (`sent`: temperature, top_p, reasoning_effort, max_tokens, the number of tools; `llm_stats` lists each
-combination with its call count). With `relay=false` the settings depend on the agent.
+(`filled_calls`); each call row names the fields (`filled`).
+
+Apart from that the relay passes every field on as the agent sent it, and records it: `sent` holds every field a
+call carried in the end (messages left out, tools counted), and `llm_stats` lists each combination with its call
+count. Two kinds of field are warned about in `run_status`'s hint, in `llm_stats` and in the index cell
+(`unexpected params`), since they may change a result without anyone seeing it:
+- `unknown_fields`: fields the relay does not know (anything but the model's settings, `max_tokens`,
+  `max_completion_tokens`, `model`, `messages`, `tools`, `tool_choice`, `parallel_tool_calls` and streaming), such
+  as a seed, stop words, penalties or `chat_template_kwargs`;
+- `differing`: a model setting the agent sent with another value. The agent's value is used, not replaced.
+
+A full run of a benchmark with its own agent is an index result and always goes through the relay; `relay=false`
+is refused unless the run is a test run (`limit` or `tasks`).
 
 A model set to reason (`reasoning_effort`) whose first 8 answered calls in a run carry no reasoning has a broken
 setup: the relay pauses the run, and `run_status` says why in its `hint` (`resume_run` if the model does not reason

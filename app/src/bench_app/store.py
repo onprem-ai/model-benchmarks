@@ -79,7 +79,9 @@ CREATE TABLE IF NOT EXISTS index_runs (
 MIGRATIONS = [("runs", "relay_token", "TEXT"), ("runs", "index_run_id", "TEXT"),
               ("runs", "n_benchmark_tasks", "INTEGER"), ("runs", "n_timeouts", "INTEGER NOT NULL DEFAULT 0"),
               ("llm_calls", "filled", "TEXT"),
-              ("llm_calls", "sent", "TEXT")]
+              ("llm_calls", "sent", "TEXT"),
+              ("llm_calls", "unknown", "TEXT"),
+              ("llm_calls", "differs", "TEXT")]
 
 # Harbor's error type when the agent ran out of its time: the model's result (scored 0), not a broken setup
 TIMEOUT_TYPES = frozenset({"AgentTimeoutError"})
@@ -308,11 +310,12 @@ class Store:
         await self._write(f"INSERT INTO llm_calls ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
                           tuple(row.values()))
 
-    async def reasoning_by_run(self) -> dict[str, tuple[int, int]]:
-        """run_id -> (calls, reasoning tokens) of the relay's recorded calls."""
-        rows = await self._rows("SELECT run_id, COUNT(*) AS calls, COALESCE(SUM(reasoning_tokens), 0) AS reasoning "
+    async def calls_by_run(self) -> dict[str, tuple[int, int, int]]:
+        """run_id -> (calls, reasoning tokens, calls with unexpected fields) of the relay's recorded calls."""
+        rows = await self._rows("SELECT run_id, COUNT(*) AS calls, COALESCE(SUM(reasoning_tokens), 0) AS reasoning, "
+                                "SUM(CASE WHEN unknown IS NOT NULL OR differs IS NOT NULL THEN 1 ELSE 0 END) AS odd "
                                 "FROM llm_calls GROUP BY run_id", ())
-        return {r["run_id"]: (r["calls"], r["reasoning"]) for r in rows}
+        return {r["run_id"]: (r["calls"], r["reasoning"], r["odd"] or 0) for r in rows}
 
     async def llm_calls(self, run_id: str, task: str | None = None) -> list[dict]:
         if task is None:

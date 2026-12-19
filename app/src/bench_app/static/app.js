@@ -106,6 +106,8 @@ async function showIndex() {
         lines.push(cell.reasoning_tokens > 0
           ? `<div class="line" title="${cell.reasoning_tokens.toLocaleString()} reasoning tokens">thinking</div>`
           : `<div class="line${row.model.reasoning_effort ? " errs" : ""}" title="${row.model.reasoning_effort ? `set to reasoning_effort ${esc(row.model.reasoning_effort)}, but no call carried reasoning` : "no call carried reasoning"}">no thinking</div>`);
+      if (cell.unexpected_calls)
+        lines.push(`<div class="line errs" title="${cell.unexpected_calls} calls carried fields the relay does not know or other values than the model's settings: the run's page and llm_stats say which">unexpected params</div>`);
       if (run.n_timeouts) lines.push(`<div class="line">${run.n_timeouts} timeout${run.n_timeouts > 1 ? "s" : ""}</div>`);
       if (run.n_errors) lines.push(`<div class="line errs">${run.n_errors} error${run.n_errors > 1 ? "s" : ""}</div>`);
       html += `<td class="cell${sc(b)}"><a href="#/run/${esc(run.run_id)}" style="color:inherit">

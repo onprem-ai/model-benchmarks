@@ -163,7 +163,7 @@ def build_tools(bench: "callable") -> FastMCP:
         limit: Annotated[int | None, Field(gt=0, description="only the first N tasks (a quick test run)")] = None,
         tasks: Annotated[list[str] | None, Field(description="only these task ids")] = None,
         agent: Annotated[Literal["oracle", "nop"] | None, Field(description="check the task set without a model: oracle runs the reference solutions (OfficeBench has none), nop does nothing")] = None,
-        relay: Annotated[bool, Field(description="model calls through the app's relay (live text, TTFT, tokens/s per call); false: the agents call the endpoint directly")] = True,
+        relay: Annotated[bool, Field(description="model calls through the app's relay (live text, TTFT, tokens/s per call); false: the agents call the endpoint directly, only for test runs (limit or tasks)")] = True,
     ) -> RunStatus:
         """Starts one benchmark for one model. Returns the run's status; follow it with run_status(wait_seconds=...).
         A run with limit or tasks is a partial run: its score counts only its own tasks."""

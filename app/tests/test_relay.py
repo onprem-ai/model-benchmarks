@@ -183,6 +183,10 @@ async def test_relay_puts_the_models_settings_into_calls_that_lack_them(client):
     assert not err and stats["calls"] == 2 and stats["filled_calls"] == 1, stats
 
 
+def cell_unexpected(response, key):
+    return next(c for c in response.json()[0]["cells"] if c["benchmark_key"] == key)["unexpected_calls"]
+
+
 SSE_NO_REASONING = "".join(f"data: {json.dumps(c)}\n\n" for c in [
     {"id": "c2", "model": "org/model-a", "created": 1, "choices": [{"index": 0, "delta": {"role": "assistant"}}]},
     {"id": "c2", "choices": [{"index": 0, "delta": {"content": "ls -la"}, "finish_reason": "stop"}]},
@@ -220,9 +224,45 @@ async def test_a_run_whose_reasoning_model_does_not_think_is_paused_and_marked(c
     assert "carried no reasoning" in status["hint"] and "paused" in status["hint"]
     err, stats = await call(client, "llm_stats", run=run_id)
     sent = json.loads(next(iter(stats["sent"])))
-    assert sent == {"max_tokens": 4096, "reasoning_effort": "high", "temperature": 0.6, "tools": 0, "top_p": 0.95}
+    assert sent == {"max_tokens": 4096, "model": "org/model-a", "reasoning_effort": "high", "temperature": 0.6,
+                    "tools": 0, "top_p": 0.95}
+    assert stats["unknown_fields"] == {} and stats["differing"] == {}
+    assert cell_unexpected(await client.get("/api/index"), "ob") == 0
     cell = next(c for c in (await client.get("/api/index")).json()[0]["cells"] if c["benchmark_key"] == "ob")
     assert cell["run"]["run_id"] == run_id and cell["reasoning_tokens"] == 0
+
+
+@respx.mock
+async def test_relay_passes_unknown_fields_on_and_warns_about_them_and_about_other_values(client):
+    """The relay changes nothing the agent sent; fields it does not know and settings with another value than the
+    model's are recorded, counted and named in the run's hint and the index cell."""
+    run_id, token, _ = await start(client)
+    route = upstream()
+    body = {"model": "org/model-a", "messages": [{"role": "user", "content": "hi"}], "seed": 7,
+            "chat_template_kwargs": {"thinking": False}, "temperature": 0.2}
+    r = await client.post(f"/relay/{run_id}/v1/chat/completions", json=body,
+                          headers={"Authorization": f"Bearer {token}", "X-Session-ID": "1-1_0__AbC12__agent"})
+    assert r.status_code == 200, r.text
+    sent = json.loads(route.calls[-1].request.content)
+    assert sent["seed"] == 7 and sent["chat_template_kwargs"] == {"thinking": False} and sent["temperature"] == 0.2
+    err, stats = await call(client, "llm_stats", run=run_id)
+    assert stats["unknown_fields"] == {"chat_template_kwargs": 1, "seed": 1}
+    assert stats["differing"] == {"temperature=0.2": 1}
+    err, status = await call(client, "run_status", run=run_id)
+    assert "does not know (chat_template_kwargs, seed)" in status["hint"] and "temperature=0.2" in status["hint"]
+    cell = next(c for c in (await client.get("/api/index")).json()[0]["cells"] if c["benchmark_key"] == "ob")
+    assert cell["unexpected_calls"] == 0  # a test run (limit 1) is no index cell
+    assert cell["latest_test"]["run_id"] == run_id
+
+
+@respx.mock
+async def test_a_full_run_must_go_through_the_relay(client):
+    mock_harbor()
+    await setup_model(client)
+    err, text = await call(client, "start_run", model="model-a", benchmark="ob", relay=False)
+    assert err and "goes through the relay" in text
+    err, status = await call(client, "start_run", model="model-a", benchmark="ob", relay=False, limit=1)
+    assert not err, status
 
 
 @respx.mock
