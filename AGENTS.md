@@ -25,3 +25,8 @@ for agents working here. Start with the tool `overview`.
 
 New features go into `app/src/bench_app/service.py`, then as a tool into `tools.py`, then, if a human
 needs it, into the REST API (`api.py`) and the dashboard.
+
+## Human UIs
+
+Every human UI follows `docs/ui-style.md` (frameless compartments, one large number per fact, actions on
+hover, frozen name column in wide tables). Render a page and look at it before it ships.

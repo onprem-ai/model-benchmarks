@@ -63,48 +63,57 @@ async function showIndex() {
   const suites = [["coding", "Coding"], ["office", "Office"], ["cyber", "Cyber"]]
     .map(([key, label]) => [benchmarks.filter((b) => b.suite === key), label]).filter(([list]) => list.length);
   const ordered = suites.flatMap(([list]) => list);
-  const head = (list, label) => `<th colspan="${list.length}" style="text-align:center">${label}</th>`;
-  let html = `<h1>Accuracy index</h1>
-    <p class="sub">Every model against the ${benchmarks.length} index benchmarks. A cell shows the latest run: the share of all tasks solved (a task without a result counts as not solved).</p>`;
+  // the first benchmark of each suite opens it: a visible rule between Coding, Office and Cyber
+  const starts = new Set(suites.map(([list]) => list[0].key));
+  const sc = (b) => (starts.has(b.key) ? " suite-start" : "");
+  const head = (list, label) => `<th colspan="${list.length}" class="suite suite-start">${label}</th>`;
+  let html = `<div class="ix-page"><div class="ix-head"><h1>Accuracy index</h1>
+    <p class="sub">Every model against the ${benchmarks.length} index benchmarks. A cell shows the latest run: the share of all tasks solved (a task without a result counts as not solved).</p></div>`;
   if (!rows.length) {
-    html += `<div class="panel">No models yet. Add an endpoint and a model under <a href="#/setup">Endpoints and models</a>.</div>`;
+    html += `<section class="ix-pad">No models yet. Add an endpoint and a model under <a href="#/setup">Endpoints and models</a>.</section></div>`;
     view.innerHTML = html;
     return;
   }
-  html += `<div class="panel" style="overflow-x:auto"><table class="index"><thead>
-    <tr><th></th>${suites.map(([list, label]) => head(list, label)).join("")}<th></th></tr>
-    <tr><th>Model</th>${ordered.map((b) => `<th class="bench">${esc(b.title)}<small>${esc(b.agent)}</small></th>`).join("")}<th>Complete</th></tr>
+  html += `<section class="ix-table"><table class="index"><thead>
+    <tr><th class="model"></th>${suites.map(([list, label]) => head(list, label)).join("")}<th class="suite-start"></th></tr>
+    <tr><th class="model">Model</th>${ordered.map((b) => `<th class="bench${sc(b)}">${esc(b.title)}<small>${esc(b.agent)}</small></th>`).join("")}<th class="suite-start">Complete</th></tr>
     </thead><tbody>`;
   let anyActive = false;
   for (const row of rows) {
-    html += `<tr><td><b>${esc(row.model.name)}</b><div class="muted mono">${esc(row.model.served_model_name)}</div>
-      <button class="small" data-index="${esc(row.model.model_id)}" data-name="${esc(row.model.name)}" title="every prepared benchmark, one after the other">Run whole index</button></td>`;
+    html += `<tr><td class="model" title="served as ${esc(row.model.served_model_name)}"><b>${esc(row.model.name)}</b>
+      <button class="small hover" data-index="${esc(row.model.model_id)}" data-name="${esc(row.model.name)}" title="every prepared benchmark, one after the other">Run index</button></td>`;
     for (const b of ordered) {
       const cell = row.cells.find((c) => c.benchmark_key === b.key);
       const run = cell && cell.run;
       if (!run) {
         const checks = (cell && cell.n_checks ? ` · <a href="#/runs">${cell.n_checks} check run${cell.n_checks > 1 ? "s" : ""}</a>` : "") +
           (cell && cell.latest_test ? ` · <a href="#/run/${esc(cell.latest_test.run_id)}" title="the latest: ${esc(runLabel(cell.latest_test))} ${cell.latest_test.n_finished}/${cell.latest_test.n_tasks} of ${cell.latest_test.n_benchmark_tasks} tasks">${cell.n_tests} test run${cell.n_tests > 1 ? "s" : ""}</a>` : "");
-        html += `<td class="cell empty"><div class="score">·</div><div class="meta">not run${checks}</div>
-          <button class="small" data-start="${esc(row.model.model_id)}" data-bench="${esc(b.key)}">Start</button></td>`;
+        html += `<td class="cell empty${sc(b)}"><div class="score">–</div>${checks ? `<div class="line">${checks.replace(/^ · /, "")}</div>` : ""}
+          <button class="small hover" data-start="${esc(row.model.model_id)}" data-bench="${esc(b.key)}">Start</button></td>`;
         continue;
       }
       const active = ACTIVE.has(run.state);
       anyActive ||= active;
       const done = run.n_tasks ? (100 * run.n_finished) / run.n_tasks : 0;
-      html += `<td class="cell"><a href="#/run/${esc(run.run_id)}" style="color:inherit">
-        <div class="score${run.outcome === "failed" ? " bad" : ""}">${scoreText(run)}</div>
-        <div class="meta">${runBadge(run)} ${run.n_finished}/${run.n_tasks}${run.n_errors && run.outcome !== "errors" ? ` · ${run.n_errors} err` : ""}</div>
+      // one large number; below it only what is not plain: the state of a run not done, then timeouts and errors,
+      // each on its own line
+      const lines = [];
+      if (run.state !== "finished" || run.n_finished < run.n_tasks || run.partial)
+        lines.push(`<div class="line state-${esc(run.state)}">${esc(runLabel(run))} ${ofTasks(run)}</div>`);
+      if (run.n_timeouts) lines.push(`<div class="line">${run.n_timeouts} timeout${run.n_timeouts > 1 ? "s" : ""}</div>`);
+      if (run.n_errors) lines.push(`<div class="line errs">${run.n_errors} error${run.n_errors > 1 ? "s" : ""}</div>`);
+      html += `<td class="cell${sc(b)}"><a href="#/run/${esc(run.run_id)}" style="color:inherit">
+        <div class="score${run.outcome === "failed" ? " bad" : ""}">${scoreText(run)}</div>${lines.join("")}
         ${active ? `<div class="bar"><span style="width:${done.toFixed(1)}%"></span></div>` : ""}</a>
-        ${active ? "" : `<button class="small" data-start="${esc(row.model.model_id)}" data-bench="${esc(b.key)}">Run again</button>`}
+        ${active ? "" : `<button class="small hover again" data-start="${esc(row.model.model_id)}" data-bench="${esc(b.key)}" title="run again">↻</button>`}
         </td>`;
     }
-    html += `<td class="cell"><div class="score">${row.complete}/${benchmarks.length}</div></td></tr>`;
+    html += `<td class="cell complete suite-start">${row.complete}/${benchmarks.length}</td></tr>`;
   }
-  html += `</tbody></table></div>`;
+  html += `</tbody></table></section>`;
   const shown = indexRuns.filter((x) => x.state === "running").concat(indexRuns.filter((x) => x.state !== "running").slice(0, 3));
   if (shown.length) {
-    html += `<h2>Index runs</h2><div class="panel"><table><thead><tr><th>Model</th><th>State</th><th>Benchmarks</th><th></th></tr></thead><tbody>`;
+    html += `<h2>Index runs</h2><section class="ix-table"><table class="ix-runs"><thead><tr><th>Model</th><th>State</th><th>Benchmarks</th><th></th></tr></thead><tbody>`;
     for (const x of shown) {
       anyActive ||= x.state === "running";
       const items = x.items.map((i) => {
@@ -116,11 +125,15 @@ async function showIndex() {
         <td><span class="state ${esc(x.state)}">${esc(x.test ? (x.state === "finished" ? "test done" : `test ${x.state}`) : x.state)}</span> ${x.done}/${x.items.length} benchmarks</td><td>${items}</td>
         <td>${x.state === "running" ? `<button class="small danger" data-cancel-index="${esc(x.index_run_id)}">Cancel</button>` : ""}</td></tr>`;
     }
-    html += `</tbody></table></div>`;
+    html += `</tbody></table></section>`;
   }
   const notes = benchmarks.filter((b) => b.note);
-  if (notes.length) html += notes.map((b) => `<div class="note"><b>${esc(b.title)}:</b> ${esc(b.note)}</div>`).join("");
-  view.innerHTML = html;
+  if (notes.length) html += `<section class="ix-notes">${notes.map((b) => `<p><b>${esc(b.title)}:</b> ${esc(b.note)}</p>`).join("")}</section>`;
+  // the page redraws every few seconds while a run is active: the table keeps where it was scrolled to
+  const scrolled = view.querySelector(".ix-table")?.scrollLeft || 0;
+  view.innerHTML = html + `</div>`;
+  const table = view.querySelector(".ix-table");
+  if (table) table.scrollLeft = scrolled;
   view.querySelectorAll("[data-start]").forEach((button) => button.addEventListener("click", () => startRun(button.dataset.start, button.dataset.bench)));
   view.querySelectorAll("[data-index]").forEach((button) => button.addEventListener("click", () => startIndexRun(button.dataset.index, button.dataset.name)));
   view.querySelectorAll("[data-cancel-index]").forEach((button) => button.addEventListener("click", async () => {

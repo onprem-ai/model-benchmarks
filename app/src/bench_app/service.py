@@ -1136,6 +1136,16 @@ class Bench:
                 except TaskSetMissing:
                     pass
 
+    async def recount_ended_errors(self) -> None:
+        """Ended runs whose stored errors may still hold timeouts (counted apart since n_timeouts): their figures
+        once more from Harbor. Runs with errors only; one that Harbor cannot read keeps its figures."""
+        for r in await self.store.runs():
+            if r.state not in ACTIVE and r.n_errors:
+                try:
+                    await self._read(r)
+                except BenchError:
+                    pass
+
     async def advance_index_runs(self) -> None:
         for ir in await self.store.index_runs():
             if ir.state == "running":

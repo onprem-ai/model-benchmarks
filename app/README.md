@@ -134,6 +134,8 @@ A human, in the dashboard:
 2. **Index**: click Start in the model's row under the benchmark, choose the number of tasks at once.
 3. **Run**: watch the tasks, change the number at once, open the live view.
 
+The dashboard's look follows `docs/ui-style.md`.
+
 A check of a task set without a model: `start_run` with `agent="oracle"` (the reference solutions) and
 `limit` or `tasks`. Check runs show under Runs, not as index results. OfficeBench has no reference
 solutions, so an oracle run fails there.

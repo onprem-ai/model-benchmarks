@@ -70,12 +70,24 @@ th { color: var(--muted); font-weight: 500; font-size: 12px; text-transform: upp
 tr:hover td { background: rgba(255,255,255,.015); }
 .index th.bench { text-transform: none; letter-spacing: 0; font-size: 12px; text-align: center; min-width: 118px; }
 .index th.bench small { display: block; color: var(--muted); font-weight: 400; }
-.cell { text-align: center; }
-.cell .score { font: 600 18px var(--mono); }
-.cell .meta { font-size: 11px; color: var(--muted); }
-.cell button { margin-top: 4px; }
+.index td { padding: 6px 8px; }
+.index td.model { white-space: nowrap; }
+.index td.model b { font-weight: 600; }
+.cell { text-align: center; position: relative; }
+.cell .score { font: 600 18px var(--mono); line-height: 1.25; }
+.cell .line { font-size: 11px; line-height: 1.35; color: var(--muted); white-space: nowrap; }
+.cell .line.errs { color: var(--warn); }
+.cell .line.state-running, .cell .line.state-queued { color: var(--run); }
+.cell .line.state-cancelled, .cell .line.state-cancelling { color: var(--bad); }
 .cell.empty .score { color: var(--line); }
 .cell .score.bad { color: var(--bad); font-size: 14px; }
+.cell.complete { font: 600 14px var(--mono); color: var(--muted); }
+/* actions take no room: they show over the cell (or under the model's name) while the pointer is on the row */
+.index button.hover { visibility: hidden; }
+.index tr:hover button.hover { visibility: visible; }
+.cell button.hover { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
+.cell button.hover.again { left: auto; right: 2px; top: 2px; transform: none; padding: 0 6px; }
+.index td.model button.hover { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); }
 .bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 6px auto 0; width: 90px; }
 .bar > span { display: block; height: 100%; background: var(--run); }
 .state { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; border: 1px solid currentColor; }
@@ -113,6 +125,25 @@ dialog::backdrop { background: rgba(0,0,0,.6); }
 input:disabled { opacity: .5; }
 /* Throughput page: compartments. The page runs from edge to edge, the parts touch, hairlines between them. */
 main:has(.tp-page) { padding: 0; max-width: none; }
+/* Index page: the same frameless compartments, edge to edge, hairlines between the parts */
+main:has(.ix-page) { padding: 0; max-width: none; }
+.ix-page > * { margin: 0; border-bottom: 1px solid var(--line); }
+.ix-page > .ix-head { padding: 18px 24px 14px; }
+.ix-page > .ix-head .sub { margin: 0; }
+.ix-page > h2 { padding: 12px 24px; font-size: 13px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.ix-table { overflow-x: auto; }
+.ix-table table th:first-child, .ix-table table td:first-child { padding-left: 24px; }
+.ix-table table th:last-child, .ix-table table td:last-child { padding-right: 24px; }
+.ix-table tbody tr:last-child td { border-bottom: 0; }
+.ix-pad, .ix-notes { padding: 12px 24px; }
+.ix-notes p { margin: 4px 0; color: var(--muted); font-size: 12px; }
+/* the suites: a clearly visible rule and a little air where Coding, Office, Cyber and Complete begin */
+.index th.suite { text-align: center; color: var(--text); }
+.index .suite-start { border-left: 2px solid #4a4f57; padding-left: 14px; }
+/* the model column stays put; only the benchmark columns scroll sideways. A sticky cell needs a solid
+   background (the page's), also under the row hover. */
+.index .model { position: sticky; left: 0; z-index: 2; background: var(--bg); box-shadow: inset -1px 0 var(--line); }
+.index tr:hover td.model { background: #121212; }
 .tp-chart, .pr-gauge, .pr-charts, .tl-wrap, #tp-runs { background: none; border: 0; border-radius: 0; }
 .tp-page > * { margin: 0; border-bottom: 1px solid var(--line); }
 .tp-page > dialog { border: 1px solid var(--line); margin: auto; }

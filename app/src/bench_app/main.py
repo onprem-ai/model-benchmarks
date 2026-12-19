@@ -48,12 +48,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.bench = holder["bench"] = bench = Bench(settings, store, harbor)
         app.state.relay = bench.relay = relay.Relay(bench)
         await bench.backfill_benchmark_sizes()
+        recount = asyncio.create_task(bench.recount_ended_errors())  # in the background: one Harbor read per run
         scheduler = asyncio.create_task(_advance_index_runs(bench, settings.index_interval_sec))
         try:
             async with mcp.session_manager.run():
                 yield
         finally:
             scheduler.cancel()
+            recount.cancel()
             await relay_close(app)
             await harbor.aclose()
 
