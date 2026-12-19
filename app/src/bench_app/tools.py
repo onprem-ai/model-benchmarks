@@ -32,7 +32,8 @@ Typical flow:
    The model calls go through the app's relay: llm_stats shows TTFT, tokens per second and tokens, per task too.
 4. When tasks fail: list_tasks(errors_only=true), task_detail (exception, verifier output, files),
    task_steps (what the agent did), read_task_file, peek_task (live terminal of a running task).
-   retry_errors once the cause is fixed.
+   retry_errors once the cause is fixed. A timeout (the agent ran out of time) is the model's result, scored 0:
+   run_status counts timeouts apart from errors, and retry_errors leaves them alone.
 Runs are referenced by run_id or 'latest'; models by name or id; benchmarks by key.
 The score is the solved share of all tasks of the run (an unfinished or failed task counts 0)."""
 
@@ -246,7 +247,7 @@ def build_tools(bench: "callable") -> FastMCP:
         run: Run_ = "latest",
         state: Annotated[Literal["queued", "running", "paused", "cancelling", "finished", "cancelled"] | None,
                          Field(description="only tasks in this state")] = None,
-        errors_only: Annotated[bool, Field(description="only tasks whose latest attempt ended in an error")] = False,
+        errors_only: Annotated[bool, Field(description="only tasks whose latest attempt ended in an error (not a timeout)")] = False,
         limit: Annotated[int, Field(ge=1, le=1000)] = 50,
         offset: Annotated[int, Field(ge=0)] = 0,
     ) -> list[TaskRow]:

@@ -77,7 +77,15 @@ CREATE TABLE IF NOT EXISTS index_runs (
 """
 # columns added after the first release: (table, column, type)
 MIGRATIONS = [("runs", "relay_token", "TEXT"), ("runs", "index_run_id", "TEXT"),
-              ("runs", "n_benchmark_tasks", "INTEGER")]
+              ("runs", "n_benchmark_tasks", "INTEGER"), ("runs", "n_timeouts", "INTEGER NOT NULL DEFAULT 0")]
+
+# Harbor's error type when the agent ran out of its time: the model's result (scored 0), not a broken setup
+TIMEOUT_TYPES = frozenset({"AgentTimeoutError"})
+
+
+def is_error(error_type: str | None) -> bool:
+    """An error proper: something broke and no answer was judged. A timeout is not one."""
+    return bool(error_type) and error_type not in TIMEOUT_TYPES
 
 
 def now() -> str:
@@ -127,7 +135,8 @@ class Run(BaseModel):
     n_tasks: int
     state: str = Field(description="Harbor's job state as last seen: queued, running, paused, finished, cancelled")
     n_finished: int
-    n_errors: int
+    n_errors: int = Field(description="finished tasks that ended in an error (not counting timeouts)")
+    n_timeouts: int = Field(default=0, description="finished tasks whose agent ran out of time: scored 0, not errors")
     score: float | None = Field(description="sum of the rewards over all tasks of the benchmark; a task without a reward counts 0")
     created_at: str
     finished_at: str | None
@@ -314,8 +323,8 @@ class Store:
         rows = await self._rows("SELECT * FROM runs WHERE run_id = ?", (run_id,))
         return Run(**rows[0]) if rows else None
 
-    async def update_run(self, run_id: str, *, state: str, n_finished: int, n_errors: int,
+    async def update_run(self, run_id: str, *, state: str, n_finished: int, n_errors: int, n_timeouts: int,
                          score: float | None, finished_at: str | None) -> None:
         await self._write(
-            "UPDATE runs SET state = ?, n_finished = ?, n_errors = ?, score = ?, finished_at = ? WHERE run_id = ?",
-            (state, n_finished, n_errors, score, finished_at, run_id))
+            "UPDATE runs SET state = ?, n_finished = ?, n_errors = ?, n_timeouts = ?, score = ?, finished_at = ? "
+            "WHERE run_id = ?", (state, n_finished, n_errors, n_timeouts, score, finished_at, run_id))

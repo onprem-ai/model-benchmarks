@@ -237,11 +237,21 @@ async def test_run_status_counts_score_and_hint(client):
     await call(client, "start_run", model="model-a", benchmark="ob")
     err, s = await call(client, "run_status", run="latest")
     assert not err, s
-    assert (s["finished"], s["running"], s["errors"], s["solved"]) == (2, 1, 1, 1)
+    assert (s["finished"], s["running"], s["errors"], s["timeouts"], s["solved"]) == (2, 1, 0, 1, 1)
     assert s["score"] == pytest.approx(1 / 3) and s["score_of_finished"] == 0.5
-    assert s["error_types"] == {"AgentTimeoutError": 1}
+    assert s["error_types"] == {}  # a timeout is the model's result, not an error
     assert s["running_tasks"][0]["task"] == "1-3_0" and s["running_tasks"][0]["phase"] == "agent_run"
     assert s["eta_sec"] == 50  # 1 remaining x 100 s mean / concurrency 2
+    assert s["hint"] is None
+    err, rows = await call(client, "list_tasks")
+    assert [r["outcome"] for r in rows] == ["solved", "timeout", "running"]
+    err, rows = await call(client, "list_tasks", errors_only=True)
+    assert rows == []
+    respx.get(f"{HARBOR}/rollouts").mock(return_value=httpx.Response(200, json={"items": [
+        ROLLOUTS[0], rollout("r2", "1-2_0", reward=None, error="RuntimeError"), ROLLOUTS[2]],
+        "total": 3, "next_page_token": ""}))
+    err, s = await call(client, "run_status", run="latest")
+    assert (s["errors"], s["timeouts"], s["error_types"]) == (1, 0, {"RuntimeError": 1})
     assert "task_detail" in s["hint"]  # 1 of 2 finished failed
     err, rows = await call(client, "list_tasks", errors_only=True)
     assert [r["task"] for r in rows] == ["1-2_0"]
@@ -279,10 +289,11 @@ async def test_controls(client):
     await call(client, "cancel_run", run="latest", force=True)
     assert json.loads(cancel.calls[0].request.content) == {"force": True}
     respx.get(f"{HARBOR}/rollouts").mock(return_value=httpx.Response(200, json={"items": [
-        ROLLOUTS[0], ROLLOUTS[1], rollout("r3", "1-3_0", reward=0.0)], "total": 3, "next_page_token": ""}))
-    retry = respx.post(f"{HARBOR}/rollouts/r2/retry").mock(return_value=httpx.Response(200, json={"rollout_id": "r2b"}))
+        ROLLOUTS[0], ROLLOUTS[1], rollout("r3", "1-3_0", reward=None, error="RuntimeError")],
+        "total": 3, "next_page_token": ""}))
+    retry = respx.post(f"{HARBOR}/rollouts/r3/retry").mock(return_value=httpx.Response(200, json={"rollout_id": "r3b"}))
     err, retried = await call(client, "retry_errors", run="latest")
-    assert retried == ["1-2_0"] and retry.called
+    assert retried == ["1-3_0"] and retry.called  # the timeout (1-2_0) is the model's result: not retried
 
 
 @respx.mock

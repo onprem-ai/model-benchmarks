@@ -20,7 +20,7 @@ from bench_app.benchmarks import (BENCHMARKS, BY_KEY, SUITES, AgentKind, Benchma
                                   job_config, task_names)
 from bench_app.config import Settings
 from bench_app.harbor import Harbor, HarborError
-from bench_app.store import Endpoint, IndexRun, Model, Run, Store, new_id, now, run_outcome
+from bench_app.store import TIMEOUT_TYPES, Endpoint, IndexRun, Model, Run, Store, is_error, new_id, now, run_outcome
 
 ACTIVE = {"queued", "running", "paused", "cancelling"}
 MAX_WAIT_SEC = 300
@@ -109,11 +109,14 @@ class TaskRow(BaseModel):
     finished_at: str | None
     duration_sec: float | None = None
 
-    @computed_field(description="solved (reward 1), partial, unsolved, error (no answer judged), else the state")
+    @computed_field(description="solved (reward 1), partial, unsolved, timeout (the agent ran out of time: scored "
+                                "0), error (something broke: no answer judged), else the state")
     @property
     def outcome(self) -> str:
         if self.state != "finished":
             return self.state
+        if self.error_type in TIMEOUT_TYPES:
+            return "timeout"
         if self.error_type:
             return "error"
         if self.reward is not None and self.reward >= 1:
@@ -257,13 +260,16 @@ class RunStatus(BaseModel):
     queued: int
     running: int
     finished: int
-    errors: int = Field(description="finished tasks whose latest attempt ended in an error (no answer judged)")
+    errors: int = Field(description="finished tasks whose latest attempt ended in an error (no answer judged); "
+                                    "timeouts are counted apart")
+    timeouts: int = Field(default=0, description="finished tasks whose agent ran out of time: scored 0, a result of "
+                                                 "the model, not an error")
     outcome: str | None = Field(default=None, description="an ended run: ok, errors or failed (every finished task "
                                                           "ended in an error: the score is no result)")
     solved: int = Field(description="finished tasks with reward 1")
     score: float | None = Field(description="solved share of all tasks: the index figure (unfinished counts 0)")
     score_of_finished: float | None = Field(description="mean reward of the finished tasks: where the score is heading")
-    error_types: dict[str, int] = Field(default_factory=dict)
+    error_types: dict[str, int] = Field(default_factory=dict, description="the errors by type (timeouts not included)")
     running_tasks: list[RunningTask] = Field(default_factory=list)
     recent: list[TaskRow] = Field(default_factory=list, description="the last finished tasks, newest first")
     elapsed_sec: float | None = None
@@ -762,7 +768,8 @@ class Bench:
             reward = (job.get("rewards") or {}).get("reward") or {}
             score = (reward["mean"] * reward["count"] / run.n_tasks) if reward.get("mean") is not None and run.n_tasks else None
         figures = {"state": job["state"], "n_finished": job["rollouts"].get("n_finished", 0),
-                   "n_errors": sum(1 for r in rows if r.error_type) if rows is not None else job.get("n_errors", 0),
+                   "n_errors": sum(1 for r in rows if is_error(r.error_type)) if rows is not None else job.get("n_errors", 0),
+                   "n_timeouts": sum(1 for r in rows if r.error_type in TIMEOUT_TYPES) if rows is not None else run.n_timeouts,
                    "score": score, "finished_at": str(job["finished_at"]) if job.get("finished_at") else None}
         if any(getattr(run, k) != v for k, v in figures.items()):
             await self.store.update_run(run.run_id, **figures)
@@ -865,7 +872,7 @@ class Bench:
             return RunDetail(run=run, benchmark=benchmark, model=model, concurrency=None, harbor_error=str(exc))
         errors: dict[str, int] = {}
         for r in rows:
-            if r.error_type:
+            if is_error(r.error_type):
                 errors[r.error_type] = errors.get(r.error_type, 0) + 1
         return RunDetail(run=run, benchmark=benchmark, model=model, concurrency=job.get("concurrency"),
                          counts=job["rollouts"], tasks=rows, error_types=errors)
@@ -894,12 +901,12 @@ class Bench:
             run, job, rows = await self._read(run)
         except BenchError as exc:
             return RunStatus(**base, state=run.state, concurrency=None, queued=0, running=0, finished=run.n_finished,
-                             errors=run.n_errors, solved=0, score=run.score, score_of_finished=None,
+                             errors=run.n_errors, timeouts=run.n_timeouts, solved=0, score=run.score, score_of_finished=None,
                              harbor_error=str(exc), hint="harbor serve cannot be read; the figures are the last seen")
         finished = [r for r in rows if r.state == "finished"]
         errors: dict[str, int] = {}
         for r in finished:
-            if r.error_type:
+            if is_error(r.error_type):
                 errors[r.error_type] = errors.get(r.error_type, 0) + 1
         durations = [r.duration_sec for r in finished if r.duration_sec]
         concurrency = job.get("concurrency") or 1
@@ -912,6 +919,7 @@ class Bench:
             **base, state=run.state, concurrency=job.get("concurrency"),
             queued=job["rollouts"].get("n_queued", 0) + job["rollouts"].get("n_paused", 0),
             running=len(running), finished=len(finished), errors=sum(errors.values()),
+            timeouts=sum(1 for r in finished if r.error_type in TIMEOUT_TYPES),
             solved=sum(1 for r in finished if (r.reward or 0) >= 1), score=run.score,
             score_of_finished=round(sum(r.reward or 0 for r in finished) / len(finished), 4) if finished else None,
             error_types=errors, running_tasks=running[:20], recent=recent, elapsed_sec=_age(job.get("started_at")),
@@ -1037,7 +1045,7 @@ class Bench:
         if state:
             rows = [r for r in rows if r.state == state]
         if errors_only:
-            rows = [r for r in rows if r.error_type]
+            rows = [r for r in rows if is_error(r.error_type)]
         return rows[offset:offset + limit]
 
     async def _action(self, ref: str, action) -> RunStatus:

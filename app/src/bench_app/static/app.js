@@ -22,7 +22,7 @@ const runBadge = (r) => {
   return `<span class="state ${esc(r.outcome === "errors" ? "paused" : r.state)}">${label}</span>`;
 };
 const scoreText = (r) => (r.outcome === "failed" ? "no result" : pct(r.score));
-const TASK_CLASS = { solved: "finished", partial: "paused", unsolved: "muted-state", error: "error" };
+const TASK_CLASS = { solved: "finished", partial: "paused", unsolved: "muted-state", timeout: "muted-state", error: "error" };
 const taskBadge = (t) => `<span class="state ${esc(TASK_CLASS[t.outcome] || t.state)}">${esc(t.outcome || t.state)}</span>`;
 const ofTasks = (r) => `${r.n_finished}/${r.n_tasks}${r.partial ? ` <span class="muted">of ${r.n_benchmark_tasks}</span>` : ""}`;
 
@@ -539,6 +539,7 @@ async function showRun(runId) {
     <div class="kpi"><b>${r.n_finished}/${r.n_tasks}</b><span>finished</span></div>
     <div class="kpi"><b>${c.n_running ?? "–"}</b><span>running now</span></div>
     <div class="kpi"><b>${(c.n_queued ?? 0) + (c.n_paused ?? 0)}</b><span>waiting</span></div>
+    <div class="kpi"><b>${r.n_timeouts ?? 0}</b><span>timeouts (scored 0)</span></div>
     <div class="kpi${r.n_errors ? " bad" : ""}"><b>${r.n_errors}</b><span>errors</span></div></div>`;
   if (r.outcome === "failed") html += `<div class="note err">Every finished task ended in an error, so the score is no result. Usually the setup is the cause, not the model: open a task below for its exception, fix the cause, then Retry errors.</div>`;
   html += `<div class="panel row" style="justify-content:space-between">
@@ -549,7 +550,7 @@ async function showRun(runId) {
     <div class="row">
       <button data-act="pause" ${r.state === "running" || r.state === "queued" ? "" : "disabled"}>Pause</button>
       <button data-act="resume" ${r.state === "paused" ? "" : "disabled"}>Resume</button>
-      <button data-act="retry-errors" ${r.n_errors && !active ? "" : "disabled"} title="start the tasks that ended in an error again">Retry errors</button>
+      <button data-act="retry-errors" ${r.n_errors && !active ? "" : "disabled"} title="start the tasks that ended in an error again (not the timeouts: those are the model's result)">Retry errors</button>
       <button data-act="cancel" class="danger" ${active ? "" : "disabled"}>Cancel</button></div></div>`;
   if (llm && llm.relay) {
     const num = (v, unit = "") => (v === null || v === undefined ? "–" : `${v}${unit}`);

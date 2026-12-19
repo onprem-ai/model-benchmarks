@@ -85,6 +85,7 @@ def test_a_run_whose_tasks_all_failed_is_failed_not_finished():
 def test_a_task_says_how_it_ended():
     row = dict(task="t", rollout_id="1", phase=None, attempts=1, started_at=None, finished_at=None)
     assert TaskRow(**row, state="finished", reward=None, error_type="RuntimeError").outcome == "error"
+    assert TaskRow(**row, state="finished", reward=None, error_type="AgentTimeoutError").outcome == "timeout"
     assert TaskRow(**row, state="finished", reward=1.0, error_type=None).outcome == "solved"
     assert TaskRow(**row, state="finished", reward=0.5, error_type=None).outcome == "partial"
     assert TaskRow(**row, state="finished", reward=0.0, error_type=None).outcome == "unsolved"
