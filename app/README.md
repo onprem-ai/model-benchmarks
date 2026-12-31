@@ -90,6 +90,10 @@ by design). A call counts as thinking when the endpoint counted reasoning tokens
 with relay figures `thinking` or `no thinking` (warn colour when the model
 was set to reason), so two models are only compared side by side when they thought alike.
 
+An endpoint may report a failure inside a stream it has already opened with HTTP 200 (an API gateway whose
+first-token deadline passed). The relay records such a call as failed and answers 503, or the endpoint's own
+error status, so the agent tries again. `run_status` warns in its `hint` when more than 1 % of the calls failed.
+
 Tokens per second while calls stream are estimated from the streamed text: one chunk can carry several
 tokens (speculative decoding), so chunks are not counted as tokens. Each run learns its tokens per
 character from its finished calls; when a call ends, the endpoint's own count (usage) settles the

@@ -480,6 +480,12 @@ class Relay:
 
     def _take(self, call: Call, chunk: dict, acc: dict | None) -> None:
         """One streamed chunk: timing, live text, usage; acc collects the whole answer when the agent wants it."""
+        if problem := chunk.get("error"):
+            # An endpoint that opened the stream before it knew the outcome can only report a failure inside it.
+            problem = problem if isinstance(problem, dict) else {"message": str(problem)}
+            code = problem.get("code")
+            call.status = code if isinstance(code, int) and 400 <= code < 600 else 503
+            call.error = f"{code or problem.get('type') or 'error'}: {problem.get('message')}"[:500]
         if chunk.get("usage"):
             call.usage = chunk["usage"]
         if acc is not None:
@@ -537,6 +543,12 @@ class Relay:
                     slot["finish_reason"] = choice["finish_reason"]
 
     @staticmethod
+    def _unanswered(call: Call) -> None:
+        """A stream that ended without text, tool call and finish reason is a failure, not an empty answer."""
+        if not call.error and not call.chunks and call.finish_reason is None:
+            call.status, call.error = 503, "the stream ended without an answer"
+
+    @staticmethod
     def _chunks(line: str):
         if not line.startswith("data:"):
             return None
@@ -555,6 +567,7 @@ class Relay:
                 if (chunk := self._chunks(line)) is not None:
                     self._take(call, chunk, None)
                 yield line + "\n"
+            self._unanswered(call)
         except httpx.HTTPError as exc:
             error = f"stream broke: {type(exc).__name__}: {exc}"
         except asyncio.CancelledError:
@@ -576,6 +589,8 @@ class Relay:
                     if await request.is_disconnected():  # the agent gave up (its timeout): stop the generation too
                         error = "the agent closed the connection"
                         break
+            else:
+                self._unanswered(call)
         except httpx.HTTPError as exc:
             error = f"stream broke: {type(exc).__name__}: {exc}"
         finally:
@@ -583,6 +598,8 @@ class Relay:
         await self._finish(call, error=error)
         if error:
             return JSONResponse({"error": {"message": f"model relay: {error}"}}, status_code=502)
+        if call.error:  # an error status, so that the agent tries again as it does for any failed call
+            return JSONResponse({"error": {"message": call.error}}, status_code=call.status)
         choices = []
         for index, slot in sorted((acc.get("choices") or {0: {"role": "assistant", "content": [], "reasoning": [],
                                                               "tool_calls": {}, "finish_reason": "stop"}}).items()):

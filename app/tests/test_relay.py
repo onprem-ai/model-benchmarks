@@ -422,3 +422,45 @@ async def test_the_request_id_names_run_task_and_call_only_for_endpoints_that_ta
     assert r.status_code == 200
     run, task, call_id = json.loads(route.calls[1].request.content)["rid"].split(":")
     assert (run, task) == (run_id, "1-1_0") and len(call_id) == 16
+
+
+def in_stream(*chunks):
+    """An endpoint that opened the stream before it knew the outcome: a comment, then the chunks."""
+    text = ": open\n\n" + "".join(f"data: {json.dumps(c)}\n\n" for c in chunks)
+    respx.post("http://gw/v1/chat/completions").mock(return_value=httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=text.encode()))
+
+
+LATE = {"error": {"message": "The model produced no response within 10 seconds", "type": "api_error",
+                  "code": "ttft_deadline_exceeded"}}
+
+
+@respx.mock
+async def test_an_error_inside_the_stream_fails_the_call(client):
+    """Read as an empty answer, it ended tasks as unsolved, and no agent tried the call again."""
+    run_id, token, _ = await start(client)
+    headers = {"Authorization": f"Bearer {token}", "X-Session-ID": "1-1_0__AbC12__agent"}
+    body = {"model": "org/model-a", "messages": [{"role": "user", "content": "hi"}]}
+    url = f"/relay/{run_id}/v1/chat/completions"
+
+    in_stream(LATE)
+    r = await client.post(url, json=body, headers=headers)
+    assert r.status_code == 503 and "ttft_deadline_exceeded" in r.json()["error"]["message"], r.text
+
+    started = {"id": "c1", "choices": [{"index": 0, "delta": {"content": "Hel"}}]}
+    in_stream(started, {"error": {"message": "prompt too long", "code": 400}})
+    r = await client.post(url, json=body, headers=headers)
+    assert r.status_code == 400, r.text  # the engine's own status: trying again would not help
+
+    in_stream()
+    r = await client.post(url, json=body, headers=headers)
+    assert r.status_code == 503 and "without an answer" in r.json()["error"]["message"], r.text
+
+    in_stream(LATE)  # an agent that streams gets the error as sent
+    r = await client.post(url, json={**body, "stream": True}, headers=headers)
+    assert r.status_code == 200 and "ttft_deadline_exceeded" in r.text
+
+    err, stats = await call(client, "llm_stats", run=run_id)
+    assert not err and (stats["calls"], stats["errors"]) == (4, 4), stats
+    err, status = await call(client, "run_status", run=run_id)
+    assert "4 of 4 model calls failed" in status["hint"] and "ttft_deadline_exceeded" in status["hint"], status["hint"]
