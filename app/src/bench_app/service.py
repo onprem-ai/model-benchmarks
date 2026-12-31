@@ -129,6 +129,8 @@ class LlmFigures(BaseModel):
     """Model calls through the relay. tok_s: output tokens per second of one call after its first token."""
     calls: int
     errors: int = Field(description="calls that failed (endpoint error, broken stream, agent gave up)")
+    error_messages: dict[str, int] = Field(default_factory=dict, description="the most frequent errors, with their "
+                                           "call count")
     in_flight: int = Field(description="calls running now")
     ttft_p50_sec: float | None = Field(description="time to first token (reasoning or answer), median")
     ttft_p90_sec: float | None
@@ -957,6 +959,10 @@ class Bench:
             why = self.relay.no_reasoning.get(run.run_id) if self.relay else None
             if why:
                 status.hint = why
+            if s.errors > 0.01 * s.calls:  # below that it is mostly agents that hang up at their time limit
+                note = (f"{s.errors} of {s.calls} model calls failed, most often: {next(iter(s.error_messages))}. "
+                        "Tasks may have failed for that reason; llm_stats by_task shows which were hit")
+                status.hint = f"{status.hint}; {note}" if status.hint else note
             odd = []
             if s.unknown_fields:
                 odd.append("fields the relay does not know (" + ", ".join(sorted(s.unknown_fields)) + ")")
@@ -980,6 +986,7 @@ class Bench:
                  and r["duration_sec"] - r["ttft_sec"] > 0.2]
         durations = [r["duration_sec"] for r in rows if r["duration_sec"] is not None]
         return dict(calls=len(rows), errors=sum(1 for r in rows if r["error"]), in_flight=inflight,
+                    error_messages=dict(collections.Counter(r["error"][:160] for r in rows if r["error"]).most_common(5)),
                     ttft_p50_sec=pct([r["ttft_sec"] for r in rows], .5), ttft_p90_sec=pct([r["ttft_sec"] for r in rows], .9),
                     tok_s_p50=round(statistics.median(rates), 1) if rates else None,
                     call_sec_p50=pct(durations, .5), call_sec_max=round(max(durations), 1) if durations else None,
